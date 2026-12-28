@@ -30,7 +30,7 @@
   <header class="masthead">
     <div class="masthead-text">
       <h1>Troll Radar</h1>
-      <p class="subtitle">Scores edits by new users on English Wikipedia seconds after they are saved, and lists first the ones most likely to be undone on widely read pages. <a href="#scoreboard">How often is it right?</a></p>
+      <p class="subtitle">Scores edits by new users on English Wikipedia seconds after they are saved, flags the ones likely to be undone within 48 hours, and compares against Wikipedia's own AI. <a href="#scoreboard">How often is it right?</a></p>
     </div>
     <div class="masthead-controls">
       <p class="freshness" id="freshness">Connecting…</p>
@@ -101,10 +101,10 @@
               <button type="button" class="explain" data-explain="views" aria-label="What are views at risk?" aria-expanded="false">?</button>
             </div>
             <select id="sort" name="sort">
-              <option value="views_at_risk">Views at risk</option>
-              <option value="risk">Highest risk</option>
-              <option value="disagreement">Biggest disagreement</option>
               <option value="recent">Most recent</option>
+              <option value="risk">Highest risk</option>
+              <option value="views_at_risk">Views at risk</option>
+              <option value="disagreement">Biggest disagreement</option>
             </select>
           </div>
         </form>
@@ -123,9 +123,9 @@
               <caption class="visually-hidden">Scored edits. Open a row to see its Wikipedia diff and what drove its score.</caption>
               <thead>
                 <tr>
-                  <th scope="col" class="col-article">Article</th>
-                  <th scope="col" class="col-risk">Undo risk</th>
-                  <th scope="col" class="col-views">Daily views</th>
+                  <th scope="col" class="col-article" id="th-article"><button type="button" class="col-sort" data-sort="recent" title="Sort by most recent"><span class="col-label">Article</span><span class="sort-arrow" aria-hidden="true"></span></button></th>
+                  <th scope="col" class="col-risk" id="th-risk"><button type="button" class="col-sort" data-sort="risk" title="Sort by highest undo risk"><span class="col-label">Undo risk</span><span class="sort-arrow" aria-hidden="true"></span></button></th>
+                  <th scope="col" class="col-views" id="th-views"><button type="button" class="col-sort" data-sort="views_at_risk" title="Sort by views at risk (risk × daily views)"><span class="col-label">Daily views</span><span class="sort-arrow" aria-hidden="true"></span></button></th>
                   <th scope="col" class="col-reason">Why</th>
                   <th scope="col" class="col-status">Status <button type="button" class="explain" data-explain="check" aria-label="What is the 48-hour check?" aria-expanded="false">?</button></th>
                 </tr>
@@ -191,8 +191,9 @@
           <span class="rival-risk"></span>
           <span class="bar-track" aria-hidden="true"><span class="bar rival"></span></span>
         </div>
+        <span class="gap-pill" hidden></span>
       </td>
-      <td class="cell-views"></td>
+      <td class="cell-views"><span class="views-main"></span><span class="views-sub" hidden></span></td>
       <td class="cell-reason"></td>
       <td class="cell-status"><span class="badge"></span></td>
     </tr>

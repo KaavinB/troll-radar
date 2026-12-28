@@ -628,16 +628,48 @@ input[type="search"]::placeholder {
   margin: -4px 0 -4px 4px;
 }
 
+.col-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: pointer;
+}
+
+.col-sort:hover {
+  color: var(--ink);
+}
+
+.ledger th[aria-sort="descending"] .col-sort {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.sort-arrow {
+  color: var(--link);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.col-views .col-sort {
+  justify-content: flex-end;
+}
+
 .col-risk {
   width: 172px;
 }
 
 .col-views {
-  width: 90px;
+  width: 118px;
 }
 
 .col-reason {
-  width: 28%;
+  width: 26%;
 }
 
 .col-status {
@@ -731,9 +763,38 @@ input[type="search"]::placeholder {
   font-weight: 600;
 }
 
+.gap-pill {
+  display: inline-block;
+  margin-top: 4px;
+  padding: 1px 6px;
+  border: 1px solid #BFDBFE;
+  border-radius: 4px;
+  background: var(--selected);
+  color: var(--link-hover);
+  font: 500 11px/1.35 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
 .cell-views {
   font: 400 14px/1.5 var(--mono);
   font-variant-numeric: tabular-nums;
+}
+
+.views-main {
+  display: block;
+}
+
+.cell-views.is-at-risk .views-main {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.views-sub {
+  display: block;
+  margin-top: 1px;
+  color: var(--muted);
+  font: 400 11px/1.3 var(--sans);
+  white-space: nowrap;
 }
 
 .cell-reason {
@@ -1276,11 +1337,11 @@ kbd {
   }
 
   .col-views {
-    width: 82px;
+    width: 108px;
   }
 
   .col-reason {
-    width: 26%;
+    width: 23%;
   }
 
   .col-status {
@@ -1359,9 +1420,16 @@ kbd {
     font-size: 13px;
   }
 
-  .cell-views::after {
+  .cell-views:not(.is-at-risk) .views-main::after {
     content: " views/day";
     color: var(--muted);
+    font-family: var(--sans);
+  }
+
+  .cell-views.is-at-risk .views-main::after {
+    content: " at risk";
+    color: var(--muted);
+    font-weight: 400;
     font-family: var(--sans);
   }
 

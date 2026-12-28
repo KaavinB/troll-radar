@@ -24,7 +24,13 @@
     disagreements: () => "Edits scored by both our model and Wikipedia's own AI, so you can see where they part ways.",
     all: () => "Every edit the model has scored, flagged or not.",
   };
-  const SORTS = ["views_at_risk", "risk", "disagreement", "recent"];
+  const SORTS = ["recent", "risk", "views_at_risk", "disagreement"];
+  const DEFAULT_SORTS = {
+    flagged: "recent",
+    undone: "recent",
+    disagreements: "disagreement",
+    all: "recent",
+  };
 
   const EXPLANATIONS = {
     views: "Undo risk multiplied by how many times the article is read on a typical day. A 50% risk on a page read 2,000 times a day is 1,000 views at risk.",
@@ -41,10 +47,10 @@
     undo_reversed: "badge-reversed",
   };
 
-  // The disagreements tab keeps its own sort, so opening it never changes the other tabs.
+  // Each tab keeps its own sensible default sort (newest first for live feeds, biggest gap for disagreements).
   const state = {
     view: "flagged",
-    sorts: { main: "views_at_risk", disagreements: "disagreement" },
+    sorts: { ...DEFAULT_SORTS },
     q: "",
     paused: false,
     items: [],
@@ -84,6 +90,9 @@
     status: $("queue-status"),
     workspace: $("workspace"),
     ledger: $("ledger"),
+    thArticle: $("th-article"),
+    thRisk: $("th-risk"),
+    thViews: $("th-views"),
     body: $("ledger-body"),
     empty: $("empty"),
     side: $("inspector-side"),
@@ -262,8 +271,7 @@
     setText(ui.freshness, state.paused ? `${text} · updates paused` : text);
   }
 
-  const sortSlot = () => (state.view === "disagreements" ? "disagreements" : "main");
-  const currentSort = () => state.sorts[sortSlot()];
+  const currentSort = () => state.sorts[state.view];
 
   function queueUrl() {
     const params = new URLSearchParams({ view: state.view, sort: currentSort(), limit: String(LIMIT) });
@@ -273,7 +281,7 @@
 
   function syncAddress() {
     const params = new URLSearchParams();
-    const usualSort = state.view === "disagreements" ? "disagreement" : "views_at_risk";
+    const usualSort = DEFAULT_SORTS[state.view];
     if (state.view !== "flagged") params.set("view", state.view);
     if (currentSort() !== usualSort) params.set("sort", currentSort());
     if (state.q) params.set("q", state.q);
@@ -285,10 +293,48 @@
     const params = new URLSearchParams(location.search);
     if (Object.hasOwn(VIEWS, params.get("view") ?? "")) state.view = params.get("view");
     else if (params.get("flagged") === "false") state.view = "all";
-    if (SORTS.includes(params.get("sort"))) state.sorts[sortSlot()] = params.get("sort");
+    if (SORTS.includes(params.get("sort"))) state.sorts[state.view] = params.get("sort");
     state.q = (params.get("q") || "").trim().slice(0, 200);
     ui.search.value = state.q;
     renderControls();
+  }
+
+  function renderSortHeaders() {
+    const sort = currentSort();
+    const configs = [
+      [
+        ui.thArticle,
+        sort === "recent",
+        sort === "recent" ? "Article · newest" : "Article",
+        sort === "recent" ? "Sorted by most recent" : "Sort by most recent",
+      ],
+      [
+        ui.thRisk,
+        sort === "risk" || sort === "disagreement",
+        sort === "disagreement" ? "Model gap" : "Undo risk",
+        sort === "risk"
+          ? state.view === "disagreements"
+            ? "Sort by biggest model gap"
+            : "Sorted by highest undo risk"
+          : "Sort by highest undo risk",
+      ],
+      [
+        ui.thViews,
+        sort === "views_at_risk",
+        sort === "views_at_risk" ? "Views at risk" : "Daily views",
+        sort === "views_at_risk"
+          ? "Sorted by views at risk (risk × daily views)"
+          : "Sort by views at risk (risk × daily views)",
+      ],
+    ];
+    for (const [th, active, label, tip] of configs) {
+      if (active) th.setAttribute("aria-sort", "descending");
+      else th.removeAttribute("aria-sort");
+      const btn = th.querySelector(".col-sort");
+      btn.title = tip;
+      setText(btn.querySelector(".col-label"), label);
+      setText(btn.querySelector(".sort-arrow"), active ? "↓" : "");
+    }
   }
 
   function renderControls() {
@@ -299,6 +345,7 @@
       if (selected) ui.panel.setAttribute("aria-labelledby", tab.id);
     }
     ui.sort.value = currentSort();
+    renderSortHeaders();
     setText(ui.viewNote, VIEWS[state.view]());
   }
 
@@ -314,17 +361,13 @@
     age.dataset.at = String(item.edit_at);
     age.dateTime = new Date(item.edit_at * 1000).toISOString();
     age.title = `Saved ${utc(item.edit_at)}`;
-    const views = row.querySelector(".cell-views");
-    views.textContent = compactCount(item.daily_views);
-    views.title = isNumber(item.daily_views)
-      ? `${count(item.daily_views)} views a day`
-      : "No pageview data for this article";
     row.querySelector(".cell-reason").textContent = shortReason(item.reason);
     patchRow(row, item);
     return row;
   }
 
   function patchRow(row, item) {
+    const sort = currentSort();
     const rated = isNumber(item.rival_risk);
     setText(row.querySelector(".age"), ago(item.edit_at));
     const risk = row.querySelector(".risk-value");
@@ -336,6 +379,35 @@
     rival.classList.toggle("is-far", rated && Math.abs(item.risk - item.rival_risk) >= GAP_WORTH_SAYING);
     row.querySelector(".bar:not(.rival)").style.width = `${item.risk * 100}%`;
     row.querySelector(".bar.rival").style.width = `${rated ? item.rival_risk * 100 : 0}%`;
+
+    const gapPill = row.querySelector(".gap-pill");
+    const showGap = sort === "disagreement" && rated;
+    gapPill.hidden = !showGap;
+    if (showGap) {
+      const pts = Math.abs(Math.round(item.risk * 100) - Math.round(item.rival_risk * 100));
+      setText(gapPill, `${pts} pt gap`);
+    }
+
+    const viewsCell = row.querySelector(".cell-views");
+    const viewsMain = viewsCell.querySelector(".views-main");
+    const viewsSub = viewsCell.querySelector(".views-sub");
+    const byAtRisk = sort === "views_at_risk";
+    viewsCell.classList.toggle("is-at-risk", byAtRisk);
+    if (byAtRisk) {
+      setText(viewsMain, compactCount(item.expected_views_at_risk));
+      viewsSub.hidden = !isNumber(item.daily_views);
+      if (isNumber(item.daily_views)) setText(viewsSub, `${compactCount(item.daily_views)}/day`);
+      viewsCell.title = isNumber(item.expected_views_at_risk)
+        ? `${count(item.expected_views_at_risk)} views at risk (${count(item.daily_views)} daily views × ${percent(item.risk)})`
+        : "No pageview data for this article";
+    } else {
+      setText(viewsMain, compactCount(item.daily_views));
+      viewsSub.hidden = true;
+      viewsCell.title = isNumber(item.daily_views)
+        ? `${count(item.daily_views)} views a day${isNumber(item.expected_views_at_risk) ? ` (${count(item.expected_views_at_risk)} at risk)` : ""}`
+        : "No pageview data for this article";
+    }
+
     const badge = row.querySelector(".badge");
     setText(badge, statusText(item));
     badge.className = `badge ${STATUS_CLASS[item.status] || STATUS_CLASS.pending}`;
@@ -368,7 +440,8 @@
       ui.empty.replaceChildren(el("strong", { text: title }), hint);
       setText(ui.count, "");
     } else {
-      setText(ui.count, shown >= LIMIT ? `Top ${LIMIT} edits` : `${count(shown)} ${shown === 1 ? "edit" : "edits"}`);
+      const prefix = currentSort() === "recent" ? "Latest" : "Top";
+      setText(ui.count, shown >= LIMIT ? `${prefix} ${LIMIT} edits` : `${count(shown)} ${shown === 1 ? "edit" : "edits"}`);
     }
 
     const known = new Set(state.items.map((item) => item.rev_id));
@@ -1484,9 +1557,19 @@
     searchTimer = setTimeout(applySearch, SEARCH_DELAY_MS);
   });
   ui.sort.addEventListener("change", () => {
-    state.sorts[sortSlot()] = ui.sort.value;
+    state.sorts[state.view] = ui.sort.value;
     changeQueue();
   });
+  for (const btn of ui.ledger.querySelectorAll(".col-sort")) {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.sort === "risk" && state.view === "disagreements" && currentSort() === "risk"
+        ? "disagreement"
+        : btn.dataset.sort;
+      if (next === currentSort()) return;
+      state.sorts[state.view] = next;
+      changeQueue();
+    });
+  }
 
   ui.body.addEventListener("click", (event) => {
     if (event.target.closest("a, .detail-row")) return;
