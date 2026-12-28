@@ -30,10 +30,10 @@
   <header class="masthead">
     <div class="masthead-text">
       <h1>Troll Radar</h1>
-      <p class="subtitle">Scores new-user edits on English Wikipedia seconds after save and orders them by estimated reader exposure.</p>
+      <p class="subtitle">Scores edits by new users on English Wikipedia seconds after they are saved, and lists first the ones most likely to be undone on widely read pages. <a href="#scoreboard">How often is it right?</a></p>
     </div>
     <div class="masthead-controls">
-      <p class="freshness" id="freshness" aria-live="polite">Connecting…</p>
+      <p class="freshness" id="freshness">Connecting…</p>
       <div class="button-row">
         <button type="button" class="button" id="pause" aria-pressed="false">Pause updates</button>
         <button type="button" class="button" id="refresh">Refresh</button>
@@ -42,59 +42,111 @@
   </header>
 
   <main>
+    <noscript><p class="banner">This page loads live data with JavaScript, which is turned off in this browser.</p></noscript>
     <div class="banner" id="error" role="alert" hidden></div>
 
-    <section class="queue" id="queue" aria-labelledby="queue-title">
-      <div class="section-head">
-        <h2 id="queue-title">Live queue</h2>
-        <p class="section-note">Undo risk is the model's estimate that someone else undoes the edit within 48 hours. Views at risk multiplies that by the article's average daily readers.</p>
-      </div>
-
-      <form class="controls" id="controls" role="search" autocomplete="off">
-        <div class="field field-search">
-          <label for="search">Article or revision id</label>
-          <input id="search" name="q" type="search" placeholder="e.g. Ann Wagner or 1290012345" maxlength="200" spellcheck="false">
+    <section class="pulse" aria-label="Live summary">
+      <dl class="pulse-stats">
+        <div>
+          <dt>Scored</dt>
+          <dd id="pulse-scored">–</dd>
+          <dd class="pulse-note">since this run began</dd>
         </div>
-        <fieldset class="field segmented">
-          <legend>Show</legend>
-          <div class="segments">
-            <input type="radio" name="flagged" id="flagged-only" value="true" checked>
-            <label for="flagged-only">Flagged only</label>
-            <input type="radio" name="flagged" id="flagged-all" value="false">
-            <label for="flagged-all">All scored</label>
-          </div>
-        </fieldset>
-        <div class="field">
-          <label for="sort">Order by</label>
-          <select id="sort" name="sort">
-            <option value="views_at_risk">Views at risk</option>
-            <option value="risk">Highest risk</option>
-            <option value="recent">Most recent</option>
-          </select>
+        <div>
+          <dt>Flagged</dt>
+          <dd id="pulse-flagged">–</dd>
+          <dd class="pulse-note" id="pulse-flagged-note">of scored edits</dd>
         </div>
-      </form>
-
-      <p class="result-count" id="result-count" aria-live="polite"></p>
-
-      <table class="ledger" id="ledger">
-        <caption class="visually-hidden">Scored edits. Select a row to see what drove its score.</caption>
-        <thead>
-          <tr>
-            <th scope="col">Article</th>
-            <th scope="col" class="num">Undo risk</th>
-            <th scope="col" class="num">Daily views</th>
-            <th scope="col">Why</th>
-            <th scope="col">Status</th>
-            <th scope="col" class="num">Lag</th>
-          </tr>
-        </thead>
-        <tbody id="ledger-body"></tbody>
-      </table>
-      <div class="empty" id="empty" hidden></div>
+        <div>
+          <dt>Already undone</dt>
+          <dd id="pulse-undone">–</dd>
+          <dd class="pulse-note">by another editor</dd>
+        </div>
+        <div>
+          <dt>Median speed</dt>
+          <dd id="pulse-speed">–</dd>
+          <dd class="pulse-note">from save to score</dd>
+        </div>
+      </dl>
+      <figure class="activity" aria-labelledby="activity-title">
+        <figcaption class="activity-head">
+          <span id="activity-title">Last 60 min</span>
+          <span class="legend">
+            <span class="legend-item"><span class="swatch swatch-scored"></span>Scored</span>
+            <span class="legend-item"><span class="swatch swatch-flagged"></span>Flagged</span>
+          </span>
+        </figcaption>
+        <div class="activity-plot" id="activity"></div>
+      </figure>
     </section>
 
-    <section class="scoreboard" aria-labelledby="scoreboard-title">
+    <section class="queue" id="queue" aria-labelledby="queue-title">
+      <h2 id="queue-title">Live queue</h2>
+
+      <div class="toolbar">
+        <div class="tabs" id="tabs" role="tablist" aria-label="Which edits to show">
+          <button type="button" class="tab" role="tab" id="tab-flagged" data-view="flagged" aria-controls="queue-panel" aria-selected="true">Flagged</button>
+          <button type="button" class="tab" role="tab" id="tab-undone" data-view="undone" aria-controls="queue-panel" aria-selected="false" tabindex="-1">Already undone</button>
+          <button type="button" class="tab" role="tab" id="tab-disagreements" data-view="disagreements" aria-controls="queue-panel" aria-selected="false" tabindex="-1">Disagreements</button>
+          <button type="button" class="tab" role="tab" id="tab-all" data-view="all" aria-controls="queue-panel" aria-selected="false" tabindex="-1">All scored</button>
+        </div>
+        <form class="controls" id="controls" role="search" autocomplete="off">
+          <div class="field field-search">
+            <label for="search">Article or revision id</label>
+            <input id="search" name="q" type="search" placeholder="e.g. Ann Wagner" maxlength="200" spellcheck="false">
+          </div>
+          <div class="field">
+            <div class="field-label">
+              <label for="sort">Sort by</label>
+              <button type="button" class="explain" data-explain="views" aria-label="What are views at risk?" aria-expanded="false">?</button>
+            </div>
+            <select id="sort" name="sort">
+              <option value="views_at_risk">Views at risk</option>
+              <option value="risk">Highest risk</option>
+              <option value="disagreement">Biggest disagreement</option>
+              <option value="recent">Most recent</option>
+            </select>
+          </div>
+        </form>
+      </div>
+
+      <div id="queue-panel" role="tabpanel" aria-labelledby="tab-flagged">
+        <p class="view-note" id="view-note"></p>
+
+        <div class="workspace" id="workspace">
+          <div class="ledger-side">
+            <div class="queue-status" id="queue-status">
+              <p class="result-count" id="result-count" role="status"></p>
+              <button type="button" class="updates" id="updates" hidden></button>
+            </div>
+            <table class="ledger" id="ledger" hidden>
+              <caption class="visually-hidden">Scored edits. Open a row to see its Wikipedia diff and what drove its score.</caption>
+              <thead>
+                <tr>
+                  <th scope="col" class="col-article">Article</th>
+                  <th scope="col" class="col-risk">Undo risk</th>
+                  <th scope="col" class="col-views">Daily views</th>
+                  <th scope="col" class="col-reason">Why</th>
+                  <th scope="col" class="col-status">Status <button type="button" class="explain" data-explain="check" aria-label="What is the 48-hour check?" aria-expanded="false">?</button></th>
+                </tr>
+              </thead>
+              <tbody id="ledger-body"></tbody>
+            </table>
+            <div class="empty" id="empty">Loading scored edits…</div>
+          </div>
+          <div class="inspector-side" id="inspector-side" hidden>
+            <div class="inspector-placeholder" id="inspector-placeholder">
+              <p>Select any edit to view its live Wikipedia diff, risk factors, and comparison with Wikipedia's AI.</p>
+              <p><kbd>J</kbd> <kbd>K</kbd> or <kbd>↓</kbd> <kbd>↑</kbd> step through edits. <kbd>Esc</kbd> closes one.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="scoreboard" id="scoreboard" aria-labelledby="scoreboard-title">
       <h2 id="scoreboard-title">Scoreboard</h2>
+      <p class="section-note">How often the model turns out right. The ranking score is PR-AUC <button type="button" class="explain" data-explain="prauc" aria-label="What is PR-AUC?" aria-expanded="false">?</button> and every edit is graded by a 48-hour check <button type="button" class="explain" data-explain="check" aria-label="What is the 48-hour check?" aria-expanded="false">?</button>.</p>
       <div class="scoreboard-panels">
         <article class="panel" aria-labelledby="live-title">
           <header class="panel-head">
@@ -118,23 +170,31 @@
 
   <footer class="footer">
     <p>Troll Radar reads public data and never edits Wikipedia. It does not show who made or undid an edit. "Undone" includes honest mistakes, so a high score is not a judgement of the editor.</p>
-    <p>Edit events from <a href="https://stream.wikimedia.org/?doc">Wikimedia EventStreams</a>. Daily readers from the <a href="https://doc.wikimedia.org/generated-data-platform/aqs/analytics-api/">Wikimedia Pageviews API</a>. Wikipedia's AI scores from <a href="https://api.wikimedia.org/wiki/Lift_Wing_API">Lift Wing</a> (revert-risk multilingual model). Article titles and diffs link to <a href="https://en.wikipedia.org/">Wikipedia</a>, whose text is available under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>.</p>
+    <p>Edit events from <a href="https://stream.wikimedia.org/?doc">Wikimedia EventStreams</a>. Daily readers from the <a href="https://doc.wikimedia.org/generated-data-platform/aqs/analytics-api/">Wikimedia Pageviews API</a>. Wikipedia's AI scores from <a href="https://api.wikimedia.org/wiki/Lift_Wing_API">Lift Wing</a> (revert-risk multilingual model). Article titles and diffs come from <a href="https://en.wikipedia.org/">Wikipedia</a>, whose text is available under <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>. Your browser loads each diff straight from Wikipedia when you open an edit; this site keeps no copy.</p>
   </footer>
+
+  <div class="explainer" id="explainer" role="status" hidden></div>
 
   <template id="row-template">
     <tr class="row">
-      <td class="cell-article" data-label="Article">
-        <button type="button" class="row-toggle" aria-expanded="false">
-          <span class="visually-hidden">Show details for</span>
-          <span class="title"></span>
-        </button>
-        <a class="diff-link" target="_blank" rel="noopener noreferrer"><span class="diff-text">View diff</span> <span aria-hidden="true">↗</span><span class="visually-hidden">(opens Wikipedia in a new tab)</span></a>
+      <td class="cell-article">
+        <button type="button" class="row-toggle" aria-expanded="false"><span class="visually-hidden">Details for </span><span class="title"></span></button>
+        <div class="row-meta">
+          <time class="age"></time>
+          <a class="diff-link" target="_blank" rel="noopener noreferrer">Diff <span aria-hidden="true">↗</span><span class="visually-hidden"> on Wikipedia, opens in a new tab</span></a>
+        </div>
       </td>
-      <td class="num cell-risk" data-label="Undo risk"><span class="risk"></span></td>
-      <td class="num cell-views" data-label="Daily views"></td>
-      <td class="cell-reason" data-label="Why"></td>
-      <td class="cell-status" data-label="Status"><span class="badge"></span></td>
-      <td class="num cell-lag" data-label="Lag"></td>
+      <td class="cell-risk">
+        <div class="versus">
+          <span class="risk"><span class="visually-hidden">Our model </span><span class="risk-value"></span></span>
+          <span class="bar-track" aria-hidden="true"><span class="bar"></span></span>
+          <span class="rival-risk"></span>
+          <span class="bar-track" aria-hidden="true"><span class="bar rival"></span></span>
+        </div>
+      </td>
+      <td class="cell-views"></td>
+      <td class="cell-reason"></td>
+      <td class="cell-status"><span class="badge"></span></td>
     </tr>
   </template>
 </body>

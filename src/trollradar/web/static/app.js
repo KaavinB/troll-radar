@@ -2,21 +2,61 @@
 
 (() => {
   const POLL_MS = 15000;
+  const TICK_MS = 5000;
   const SEARCH_DELAY_MS = 300;
   const LIMIT = 50;
-  const SORTS = ["views_at_risk", "risk", "recent"];
+  const HIGHLIGHT_MS = 2600;
+  const PAST_QUEUE_HEADER = 260;
+  const CHECK_SECONDS = 48 * 3600;
+  const GAP_WORTH_SAYING = 0.25;
 
+  const DIFF_TIMEOUT_MS = 12000;
+  const DIFF_STEP_DELAY_MS = 200;
+  const DIFF_CACHE_SIZE = 50;
+  const DIFF_MAX_CHANGES = 24;
+  const DIFF_KEEP_AROUND = 70;
+  const DIFF_KEEP_CHANGED = 500;
+  const DIFF_KEEP_CONTEXT = 140;
+
+  const VIEWS = {
+    flagged: () => `Edits our model gives at least a ${percent(state.cutoff, 1)} chance of being undone.`,
+    undone: () => "Edits another editor has already undone. The score is the one given when the edit was saved, and it never changes.",
+    disagreements: () => "Edits scored by both our model and Wikipedia's own AI, so you can see where they part ways.",
+    all: () => "Every edit the model has scored, flagged or not.",
+  };
+  const SORTS = ["views_at_risk", "risk", "disagreement", "recent"];
+
+  const EXPLANATIONS = {
+    views: "Undo risk multiplied by how many times the article is read on a typical day. A 50% risk on a page read 2,000 times a day is 1,000 views at risk.",
+    check: "An edit counts as undone if another editor reverses it within 48 hours. Early undos show in the queue right away, but accuracy waits until the full 48 hours have passed so it stays fair.",
+    prauc: "A score from 0 to 1 for how well a model puts edits that get undone above edits that stay. Random guessing scores about the share of edits that are undone.",
+    shap: "TreeSHAP splits the model's score into one share per signal. The three signals that moved this edit's score the most are shown, and a longer bar moved it more.",
+  };
+
+  const STATUS_CLASS = {
+    pending: "badge-pending",
+    stood_48h: "badge-stood",
+    undone: "badge-undone",
+    undone_cluebot: "badge-undone",
+    undo_reversed: "badge-reversed",
+  };
+
+  // The disagreements tab keeps its own sort, so opening it never changes the other tabs.
   const state = {
-    sort: "views_at_risk",
-    flagged: true,
+    view: "flagged",
+    sorts: { main: "views_at_risk", disagreements: "disagreement" },
     q: "",
     paused: false,
-    openRev: null,
     items: [],
+    shownUrl: null,
+    pending: null,
+    openRev: null,
+    inspector: null,
     cutoff: 0.381,
     lastPredictionAt: null,
     timer: null,
     queueSeq: 0,
+    backtestText: null,
     errors: { queue: null, scoreboard: null },
   };
 
@@ -26,33 +66,54 @@
     pause: $("pause"),
     refresh: $("refresh"),
     error: $("error"),
+    scored: $("pulse-scored"),
+    flagged: $("pulse-flagged"),
+    flaggedNote: $("pulse-flagged-note"),
+    undone: $("pulse-undone"),
+    speed: $("pulse-speed"),
+    activity: $("activity"),
+    queue: $("queue"),
+    tabs: [...$("tabs").querySelectorAll(".tab")],
+    panel: $("queue-panel"),
     controls: $("controls"),
     search: $("search"),
     sort: $("sort"),
+    viewNote: $("view-note"),
     count: $("result-count"),
+    updates: $("updates"),
+    status: $("queue-status"),
+    workspace: $("workspace"),
     ledger: $("ledger"),
     body: $("ledger-body"),
     empty: $("empty"),
+    side: $("inspector-side"),
+    placeholder: $("inspector-placeholder"),
     rowTemplate: $("row-template"),
     liveCounts: $("live-counts"),
     liveMetrics: $("live-metrics"),
     backtest: $("backtest"),
+    explainer: $("explainer"),
   };
 
+  const wideLayout = matchMedia("(min-width: 1080px)");
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
   const numberFormat = new Intl.NumberFormat("en-US");
-  const timeFormat = new Intl.DateTimeFormat("en-GB", {
-    dateStyle: "medium",
-    timeStyle: "short",
+  const dateTimeFormat = new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
+  const dueFormat = new Intl.DateTimeFormat("en-GB", {
+    day: "numeric",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
     timeZone: "UTC",
   });
+  const clockFormat = new Intl.DateTimeFormat("en-GB", { timeStyle: "short", timeZone: "UTC" });
 
-  function el(tag, props, ...children) {
-    const node = document.createElement(tag);
+  function fill(node, props, children) {
     for (const [key, value] of Object.entries(props || {})) {
       if (value === null || value === undefined || value === false) continue;
-      if (key === "className") node.className = value;
-      else if (key === "text") node.textContent = value;
-      else node.setAttribute(key, value === true ? "" : String(value));
+      if (key === "text") node.textContent = value;
+      else node.setAttribute(key === "className" ? "class" : key, value === true ? "" : String(value));
     }
     for (const child of children) {
       if (child === null || child === undefined || child === false) continue;
@@ -61,7 +122,27 @@
     return node;
   }
 
+  const el = (tag, props, ...children) => fill(document.createElement(tag), props, children);
+  const svg = (tag, props, ...children) =>
+    fill(document.createElementNS("http://www.w3.org/2000/svg", tag), props, children);
+
+  function setText(node, text) {
+    if (node.textContent !== text) node.textContent = text;
+  }
+
+  function outsideLink(href, text, className) {
+    return el(
+      "a",
+      { href, className, target: "_blank", rel: "noopener noreferrer" },
+      text,
+      el("span", { "aria-hidden": "true", text: " ↗" }),
+      el("span", { className: "visually-hidden", text: " (opens in a new tab)" }),
+    );
+  }
+
   const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
+  const clamp = (value, low, high) => Math.min(Math.max(value, low), high);
+  const now = () => Date.now() / 1000;
 
   function percent(value, digits = 0) {
     return isNumber(value) ? `${(value * 100).toFixed(digits)}%` : "–";
@@ -75,12 +156,27 @@
     return isNumber(value) ? numberFormat.format(Math.round(value)) : "–";
   }
 
+  function compactCount(value) {
+    if (!isNumber(value)) return "–";
+    if (value < 999.5) return String(Math.round(value));
+    const [scaled, unit] = value < 999_500 ? [value / 1000, "k"] : [value / 1_000_000, "M"];
+    return `${scaled < 99.95 ? scaled.toFixed(1).replace(/\.0$/, "") : Math.round(scaled)}${unit}`;
+  }
+
   function duration(seconds) {
     if (!isNumber(seconds)) return "–";
-    if (seconds < 60) return `${Math.round(seconds)} s`;
-    if (seconds < 3600) return `${Math.round(seconds / 60)} min`;
-    const hours = seconds / 3600;
-    return `${hours < 10 ? hours.toFixed(1) : Math.round(hours)} h`;
+    const whole = Math.max(Math.floor(seconds), 0);
+    if (whole < 60) return `${whole}s`;
+    if (whole < 3600) return `${Math.floor(whole / 60)}m`;
+    const hours = Math.floor(whole / 3600);
+    const minutes = Math.floor((whole % 3600) / 60);
+    if (hours < 10 && minutes) return `${hours}h ${minutes}m`;
+    return hours < 48 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+  }
+
+  function ago(epochSeconds) {
+    const age = now() - epochSeconds;
+    return age < 5 ? "just now" : `${duration(age)} ago`;
   }
 
   function lag(ms) {
@@ -89,38 +185,56 @@
   }
 
   function utc(epochSeconds) {
-    return isNumber(epochSeconds) ? `${timeFormat.format(new Date(epochSeconds * 1000))} UTC` : "–";
+    return isNumber(epochSeconds) ? `${dateTimeFormat.format(new Date(epochSeconds * 1000))} UTC` : "–";
   }
+
+  const dueTime = (epochSeconds) => `${dueFormat.format(new Date(epochSeconds * 1000))} UTC`;
+  const clock = (epochSeconds) => clockFormat.format(new Date(epochSeconds * 1000));
 
   function riskLevel(risk) {
     if (!isNumber(risk)) return "";
     if (risk >= state.cutoff) return "high";
-    if (risk >= state.cutoff / 2) return "moderate";
-    return "";
+    return risk >= state.cutoff / 2 ? "moderate" : "";
   }
 
-  const STATUS = {
-    pending: { text: "Awaiting 48h", className: "badge-pending" },
-    stood_48h: { text: "Stood 48h", className: "badge-stood" },
-    undone: { text: "Undone", className: "badge-undone" },
-    undone_cluebot: { text: "Undone by ClueBot NG", className: "badge-undone" },
-    undo_reversed: { text: "Undo reversed", className: "badge-reversed" },
-  };
-
-  function outcomeSentence(item) {
-    const up = duration(item.seconds_up);
+  function statusText(item) {
+    const up = isNumber(item.seconds_up) ? duration(item.seconds_up) : null;
     switch (item.status) {
       case "stood_48h":
-        return "Not undone within 48 hours.";
+        return "Stood 48h";
       case "undone":
-        return `Undone by another editor after ${up}.`;
+        return up ? `Undone in ${up}` : "Undone";
       case "undone_cluebot":
-        return `Undone by ClueBot NG after ${up}.`;
+        return up ? `ClueBot · ${up}` : "ClueBot";
       case "undo_reversed":
-        return `Undone after ${up}, then an experienced editor put it back.`;
+        return "Undo reversed";
       default:
-        return `Awaiting the 48-hour check, due ${utc(item.edit_at + 48 * 3600)}.`;
+        return "Waiting 48h";
     }
+  }
+
+  function outcomeText(item) {
+    const later = isNumber(item.seconds_up) ? ` ${duration(item.seconds_up)} later` : "";
+    switch (item.status) {
+      case "stood_48h":
+        return "Still standing after 48 hours";
+      case "undone":
+        return `Undone${later}`;
+      case "undone_cluebot":
+        return `Undone by ClueBot NG${later}`;
+      case "undo_reversed":
+        return `Undone${later}, then put back by an experienced editor`;
+      default: {
+        const due = item.edit_at + CHECK_SECONDS;
+        return due > now() ? `48h check due ${dueTime(due)}` : "48h check running now";
+      }
+    }
+  }
+
+  // Scores start with "Likely to be undone:" and the like, which the risk column already says.
+  function shortReason(reason) {
+    const detail = reason.replace(/^(Likely to be undone|Moderate undo risk|Lower undo risk): /, "");
+    return detail.charAt(0).toUpperCase() + detail.slice(1);
   }
 
   async function fetchJSON(url) {
@@ -131,42 +245,37 @@
 
   function showErrors() {
     const failed = Object.entries(state.errors).filter(([, error]) => error);
+    ui.error.hidden = failed.length === 0;
     if (!failed.length) {
-      ui.error.hidden = true;
       ui.error.textContent = "";
       return;
     }
     const parts = failed.map(([what, error]) => `${what} (${error.message})`).join(" and ");
-    const retry = state.paused ? "Updates are paused." : `Retrying every ${POLL_MS / 1000} s.`;
-    ui.error.textContent = `Could not load the ${parts}. Showing the last data received. ${retry}`;
-    ui.error.hidden = false;
+    const retry = state.paused ? "Updates are paused." : `Trying again every ${POLL_MS / 1000} seconds.`;
+    setText(ui.error, `Could not load the ${parts}. ${retry}`);
   }
 
   function renderFreshness() {
-    let text;
-    if (!isNumber(state.lastPredictionAt)) {
-      text = "No edits scored yet";
-    } else {
-      const age = Math.max(Date.now() / 1000 - state.lastPredictionAt, 0);
-      text = `Newest score ${duration(age)} ago`;
-    }
-    ui.freshness.textContent = state.paused ? `${text} · updates paused` : text;
+    const text = isNumber(state.lastPredictionAt)
+      ? `Newest score ${ago(state.lastPredictionAt)}`
+      : "No edits scored yet";
+    setText(ui.freshness, state.paused ? `${text} · updates paused` : text);
   }
 
+  const sortSlot = () => (state.view === "disagreements" ? "disagreements" : "main");
+  const currentSort = () => state.sorts[sortSlot()];
+
   function queueUrl() {
-    const params = new URLSearchParams({
-      sort: state.sort,
-      flagged: String(state.flagged),
-      limit: String(LIMIT),
-    });
+    const params = new URLSearchParams({ view: state.view, sort: currentSort(), limit: String(LIMIT) });
     if (state.q) params.set("q", state.q);
     return `/api/queue?${params}`;
   }
 
   function syncAddress() {
     const params = new URLSearchParams();
-    if (state.sort !== "views_at_risk") params.set("sort", state.sort);
-    if (!state.flagged) params.set("flagged", "false");
+    const usualSort = state.view === "disagreements" ? "disagreement" : "views_at_risk";
+    if (state.view !== "flagged") params.set("view", state.view);
+    if (currentSort() !== usualSort) params.set("sort", currentSort());
     if (state.q) params.set("q", state.q);
     const query = params.toString();
     history.replaceState(null, "", query ? `?${query}` : location.pathname);
@@ -174,133 +283,196 @@
 
   function readAddress() {
     const params = new URLSearchParams(location.search);
-    if (SORTS.includes(params.get("sort"))) state.sort = params.get("sort");
-    state.flagged = params.get("flagged") !== "false";
+    if (Object.hasOwn(VIEWS, params.get("view") ?? "")) state.view = params.get("view");
+    else if (params.get("flagged") === "false") state.view = "all";
+    if (SORTS.includes(params.get("sort"))) state.sorts[sortSlot()] = params.get("sort");
     state.q = (params.get("q") || "").trim().slice(0, 200);
-    ui.sort.value = state.sort;
     ui.search.value = state.q;
-    $(state.flagged ? "flagged-only" : "flagged-all").checked = true;
+    renderControls();
   }
 
-  async function loadQueue() {
-    const seq = ++state.queueSeq;
-    try {
-      const data = await fetchJSON(queueUrl());
-      if (seq !== state.queueSeq) return;
-      state.items = data.items;
-      state.errors.queue = null;
-      renderQueue();
-    } catch (error) {
-      if (seq !== state.queueSeq) return;
-      state.errors.queue = error;
+  function renderControls() {
+    for (const tab of ui.tabs) {
+      const selected = tab.dataset.view === state.view;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+      if (selected) ui.panel.setAttribute("aria-labelledby", tab.id);
     }
-    showErrors();
+    ui.sort.value = currentSort();
+    setText(ui.viewNote, VIEWS[state.view]());
+  }
+
+  const rowFor = (rev) => ui.body.querySelector(`.row[data-rev="${rev}"]`);
+  const itemFor = (rev) => state.items.find((item) => item.rev_id === rev);
+
+  function createRow(item) {
+    const row = ui.rowTemplate.content.firstElementChild.cloneNode(true);
+    row.dataset.rev = String(item.rev_id);
+    row.querySelector(".title").textContent = item.display_title;
+    row.querySelector(".diff-link").href = item.diff_url;
+    const age = row.querySelector(".age");
+    age.dataset.at = String(item.edit_at);
+    age.dateTime = new Date(item.edit_at * 1000).toISOString();
+    age.title = `Saved ${utc(item.edit_at)}`;
+    const views = row.querySelector(".cell-views");
+    views.textContent = compactCount(item.daily_views);
+    views.title = isNumber(item.daily_views)
+      ? `${count(item.daily_views)} views a day`
+      : "No pageview data for this article";
+    row.querySelector(".cell-reason").textContent = shortReason(item.reason);
+    patchRow(row, item);
+    return row;
+  }
+
+  function patchRow(row, item) {
+    const rated = isNumber(item.rival_risk);
+    setText(row.querySelector(".age"), ago(item.edit_at));
+    const risk = row.querySelector(".risk-value");
+    setText(risk, percent(item.risk));
+    risk.className = `risk-value ${riskLevel(item.risk)}`;
+    const rival = row.querySelector(".rival-risk");
+    setText(rival, `Wiki AI ${percent(item.rival_risk)}`);
+    rival.title = rated ? "" : "Wikipedia's AI has not returned a score for this edit";
+    rival.classList.toggle("is-far", rated && Math.abs(item.risk - item.rival_risk) >= GAP_WORTH_SAYING);
+    row.querySelector(".bar:not(.rival)").style.width = `${item.risk * 100}%`;
+    row.querySelector(".bar.rival").style.width = `${rated ? item.rival_risk * 100 : 0}%`;
+    const badge = row.querySelector(".badge");
+    setText(badge, statusText(item));
+    badge.className = `badge ${STATUS_CLASS[item.status] || STATUS_CLASS.pending}`;
+    badge.title = outcomeText(item);
   }
 
   function emptyMessage() {
+    if (state.errors.queue) return ["The queue could not be loaded.", "It appears here once the server answers."];
     if (state.q) {
+      const hint = "Search matches part of an article title, or an exact revision id.";
       return [
-        `No scored edit matches “${state.q}”.`,
-        state.flagged
-          ? "Search matches part of an article title, or an exact revision id. Try All scored to include edits below the flag cut-off."
-          : "Search matches part of an article title, or an exact revision id.",
+        `Nothing here matches “${state.q}”.`,
+        state.view === "all" ? hint : `${hint} The All scored tab searches every edit.`,
       ];
     }
-    if (state.flagged) {
-      return [
-        "No flagged edits yet.",
-        `Edits at or above ${percent(state.cutoff, 1)} undo risk appear here within seconds of being saved.`,
-      ];
-    }
-    return ["No edits have been scored yet.", "New-user edits appear here within seconds of being saved."];
+    return {
+      flagged: ["No flagged edits yet.", "Edits above the cut-off appear here within seconds of being saved."],
+      undone: ["No scored edit has been undone yet.", "Edits show up here as soon as another editor undoes them. There is no 48-hour wait."],
+      disagreements: ["No edit has been scored by both models yet.", "Wikipedia's AI is asked about each edit just after our model scores it."],
+      all: ["No edits have been scored yet.", "Edits by new users appear here within seconds of being saved."],
+    }[state.view];
   }
 
-  function renderQueue() {
-    const focusedRev = document.activeElement?.closest?.(".row")?.dataset.rev ?? null;
-    ui.body.replaceChildren();
-
-    for (const item of state.items) {
-      const row = ui.rowTemplate.content.firstElementChild.cloneNode(true);
-      row.dataset.rev = String(item.rev_id);
-      const toggle = row.querySelector(".row-toggle");
-      toggle.setAttribute("aria-controls", `detail-${item.rev_id}`);
-      row.querySelector(".title").textContent = item.display_title;
-      const diff = row.querySelector(".diff-link");
-      diff.href = item.diff_url;
-      diff.querySelector(".diff-text").textContent = `Diff ${item.rev_id}`;
-
-      const risk = row.querySelector(".risk");
-      risk.textContent = percent(item.risk);
-      const level = riskLevel(item.risk);
-      if (level) risk.classList.add(level);
-
-      const views = row.querySelector(".cell-views");
-      views.textContent = isNumber(item.daily_views) ? count(item.daily_views) : "–";
-      if (!isNumber(item.daily_views)) views.title = "No pageview data for this article";
-
-      row.querySelector(".cell-reason").textContent = item.reason;
-      const status = STATUS[item.status] || STATUS.pending;
-      const badge = row.querySelector(".badge");
-      badge.textContent = status.text;
-      badge.classList.add(status.className);
-      row.querySelector(".cell-lag").textContent = lag(item.latency_ms);
-      ui.body.append(row);
-    }
-
+  function renderQueueStatus() {
     const shown = state.items.length;
     ui.ledger.hidden = shown === 0;
     ui.empty.hidden = shown !== 0;
     if (shown === 0) {
       const [title, hint] = emptyMessage();
       ui.empty.replaceChildren(el("strong", { text: title }), hint);
-      ui.count.textContent = "";
+      setText(ui.count, "");
     } else {
-      const capped = shown >= LIMIT ? ` (the first ${LIMIT})` : "";
-      ui.count.textContent = `${count(shown)} ${shown === 1 ? "edit" : "edits"} shown${capped}.`;
+      setText(ui.count, shown >= LIMIT ? `Top ${LIMIT} edits` : `${count(shown)} ${shown === 1 ? "edit" : "edits"}`);
     }
 
-    if (state.openRev !== null && state.items.some((item) => item.rev_id === state.openRev)) {
-      openDetail(state.openRev, { refetch: false });
-    } else {
-      state.openRev = null;
+    const known = new Set(state.items.map((item) => item.rev_id));
+    const arrived = (state.pending || []).filter((item) => !known.has(item.rev_id)).length;
+    const waiting = Math.max(arrived, 1);
+    ui.updates.hidden = state.pending === null;
+    ui.count.hidden = state.pending !== null;
+    ui.status.classList.toggle("has-updates", state.pending !== null);
+    if (state.pending) setText(ui.updates, `${count(waiting)} new ${waiting === 1 ? "update" : "updates"} — show`);
+  }
+
+  function applyQueue(items, { highlight }) {
+    const focusedRev = document.activeElement?.closest?.(".row")?.dataset.rev;
+    const rows = new Map([...ui.body.querySelectorAll(".row")].map((row) => [Number(row.dataset.rev), row]));
+    const arrived = [];
+    state.items = items;
+    state.pending = null;
+    ui.body.querySelector(".detail-row")?.remove();
+
+    let cursor = ui.body.firstElementChild;
+    for (const item of items) {
+      let row = rows.get(item.rev_id);
+      if (row) {
+        rows.delete(item.rev_id);
+        patchRow(row, item);
+      } else {
+        row = createRow(item);
+        arrived.push(row);
+      }
+      if (row === cursor) cursor = cursor.nextElementSibling;
+      else ui.body.insertBefore(row, cursor);
     }
-    if (focusedRev !== null) {
-      ui.body.querySelector(`.row[data-rev="${focusedRev}"] .row-toggle`)?.focus();
+    for (const row of rows.values()) row.remove();
+
+    if (highlight) {
+      for (const row of arrived) {
+        row.classList.add("is-new");
+        setTimeout(() => row.classList.remove("is-new"), HIGHLIGHT_MS);
+      }
+    }
+    if (state.openRev !== null && !itemFor(state.openRev)) closeEdit();
+    renderQueueStatus();
+    placeInspector();
+    if (focusedRev && !document.activeElement?.closest?.(".row")) {
+      rowFor(focusedRev)?.querySelector(".row-toggle").focus({ preventScroll: true });
+    }
+    return arrived;
+  }
+
+  function patchQueue(items) {
+    for (const fresh of items) {
+      const item = itemFor(fresh.rev_id);
+      if (item) patchRow(rowFor(item.rev_id), Object.assign(item, fresh));
     }
   }
 
-  function factorList(factors) {
-    const top = (factors || []).filter((factor) => isNumber(factor.share)).slice(0, 3);
-    if (!top.length) return el("p", { className: "detail-caption", text: "No factor breakdown was stored." });
-    const largest = Math.max(...top.map((factor) => Math.abs(factor.share)));
-    const list = el("div", { className: "factors" });
-    for (const factor of top) {
-      const width = largest > 0 ? (Math.abs(factor.share) / largest) * 50 : 0;
-      const direction = factor.share >= 0 ? "up" : "down";
-      const sign = factor.share >= 0 ? "+" : "−";
-      list.append(
-        el(
-          "div",
-          { className: "factor" },
-          el("span", { text: factor.label }),
-          el(
-            "span",
-            { className: "factor-track", "aria-hidden": "true" },
-            el("span", { className: `factor-bar ${direction}`, style: `width:${width}%` }),
-          ),
-          el("span", {
-            className: "factor-value",
-            text: `${sign}${Math.abs(factor.share).toFixed(2)}`,
-            "aria-label": `${factor.share >= 0 ? "raised" : "lowered"} the score by ${Math.abs(factor.share).toFixed(2)}`,
-          }),
-        ),
-      );
+  const sameOrder = (items) =>
+    items.length === state.items.length && items.every((item, index) => item.rev_id === state.items[index].rev_id);
+
+  const readerIsBusy = () => state.openRev !== null || window.scrollY > PAST_QUEUE_HEADER;
+
+  async function loadQueue({ force = false } = {}) {
+    const url = queueUrl();
+    const seq = ++state.queueSeq;
+    const sameView = url === state.shownUrl;
+    ui.ledger.classList.toggle("is-stale", !sameView);
+    try {
+      const { items } = await fetchJSON(url);
+      if (seq !== state.queueSeq) return;
+      state.errors.queue = null;
+      state.shownUrl = url;
+      if (!sameView) {
+        applyQueue(items, { highlight: false });
+      } else if (sameOrder(items)) {
+        state.pending = null;
+        patchQueue(items);
+        renderQueueStatus();
+      } else if (readerIsBusy() && !force) {
+        state.pending = items;
+        patchQueue(items);
+        renderQueueStatus();
+      } else {
+        applyQueue(items, { highlight: true });
+      }
+    } catch (error) {
+      if (seq !== state.queueSeq) return;
+      state.errors.queue = error;
+      if (!sameView) {
+        state.shownUrl = null;
+        applyQueue([], { highlight: false });
+      }
     }
-    return list;
+    ui.ledger.classList.remove("is-stale");
+    showErrors();
   }
 
-  function compareRow(label, value, fraction, valueText, rival = false) {
-    const width = isNumber(fraction) ? Math.min(Math.max(fraction, 0), 1) * 100 : 0;
+  function showPending() {
+    const [firstNew = ui.body.firstElementChild] = applyQueue(state.pending, { highlight: true });
+    firstNew.querySelector(".row-toggle").focus({ preventScroll: true });
+    firstNew.scrollIntoView({ block: "nearest", behavior: reducedMotion.matches ? "auto" : "smooth" });
+  }
+
+  function compareRow(label, fraction, valueText, rival = false) {
+    const width = isNumber(fraction) ? clamp(fraction, 0, 1) * 100 : 0;
     return el(
       "div",
       { className: "compare-row" },
@@ -310,107 +482,637 @@
         { className: "bar-track", "aria-hidden": "true" },
         el("span", { className: rival ? "bar rival" : "bar", style: `width:${width}%` }),
       ),
-      el("span", { className: "bar-value", text: valueText ?? decimal(value) }),
+      el("span", { className: "bar-value", text: valueText }),
     );
   }
 
-  function detailFacts(item) {
-    const rows = [
-      ["Saved", utc(item.edit_at)],
-      ["Scored after", lag(item.latency_ms)],
-      ["Daily views", isNumber(item.daily_views) ? count(item.daily_views) : "No pageview data"],
-      ["Views at risk", isNumber(item.expected_views_at_risk) ? count(item.expected_views_at_risk) : "–"],
-      ["Outcome", outcomeSentence(item)],
-      ["Model", item.model_version],
-    ];
-    const list = el("dl", { className: "detail-facts" });
-    for (const [term, value] of rows) list.append(el("dt", { text: term }), el("dd", { text: value }));
-    return list;
+  function modelComparison(item) {
+    const ours = compareRow("Our model", item.risk, percent(item.risk));
+    if (!isNumber(item.rival_risk)) {
+      return [ours, el("p", { className: "caption", text: "Wikipedia's AI has not returned a score for this edit." })];
+    }
+    const rows = [ours, compareRow("Wikipedia's AI", item.rival_risk, percent(item.rival_risk), true)];
+    if (Math.abs(item.risk - item.rival_risk) >= GAP_WORTH_SAYING) {
+      const points = Math.round(item.risk * 100) - Math.round(item.rival_risk * 100);
+      const direction = points > 0 ? "higher" : "lower";
+      rows.push(
+        el("p", { className: "gap", text: `Our model is ${Math.abs(points)} points ${direction} than Wikipedia's AI.` }),
+      );
+    }
+    return rows;
   }
 
-  function buildDetail(item) {
-    const rival = isNumber(item.rival_risk)
-      ? compareRow("Wikipedia's AI", item.rival_risk, item.rival_risk, percent(item.rival_risk), true)
-      : el("p", {
-          className: "detail-caption",
-          text: "Wikipedia's AI has not scored this edit. It is asked about a sample of edits.",
-        });
+  function factorList(factors) {
+    const top = (factors || []).filter((factor) => isNumber(factor.share)).slice(0, 3);
+    if (!top.length) return el("p", { className: "caption", text: "No breakdown was stored for this edit." });
+    const largest = Math.max(...top.map((factor) => Math.abs(factor.share)));
     return el(
-      "div",
-      {
-        className: "detail",
-        id: `detail-${item.rev_id}`,
-        role: "region",
-        "aria-label": `Details for ${item.display_title}`,
-      },
-      el("p", { className: "detail-reason", text: item.reason }),
+      "ul",
+      { className: "factors" },
+      ...top.map((factor) => {
+        const direction = factor.share >= 0 ? "up" : "down";
+        const width = largest > 0 ? (Math.abs(factor.share) / largest) * 50 : 0;
+        return el(
+          "li",
+          { className: "factor" },
+          el("span", {}, factor.label, el("span", { className: "visually-hidden", text: ` pushed the risk ${direction}` })),
+          el(
+            "span",
+            { className: "factor-track", "aria-hidden": "true" },
+            el("span", { className: `factor-bar ${direction}`, style: `width:${width}%` }),
+          ),
+        );
+      }),
+    );
+  }
+
+  function explainButton(topic, label) {
+    return el("button", {
+      type: "button",
+      className: "explain",
+      "data-explain": topic,
+      "aria-label": label,
+      "aria-expanded": "false",
+      text: "?",
+    });
+  }
+
+  function buildInspector(item) {
+    const parts = {
+      timeline: el("p", { className: "timeline" }),
+      comparison: el("div", { className: "compare" }),
+      problem: el("p", { className: "caption", role: "status", hidden: true }),
+      diff: el("div", { className: "diff" }),
+    };
+    const close = el("button", { type: "button", className: "close", "aria-label": "Close this edit" }, "×");
+    close.addEventListener("click", () => closeEdit({ restoreFocus: true }));
+
+    const reach = isNumber(item.daily_views)
+      ? `Read about ${count(item.daily_views)} times a day, which puts about ${count(item.expected_views_at_risk)} views at risk.`
+      : "There is no pageview data for this article.";
+
+    parts.node = el(
+      "article",
+      { className: "inspector", id: "inspector", "aria-labelledby": "inspector-title" },
       el(
-        "div",
-        {},
-        el("h4", { text: "What moved the score most" }),
-        factorList(item.top_factors),
-        el("p", {
-          className: "detail-caption",
-          text: "TreeSHAP shares in log-odds. Red bars raised the undo risk; green bars lowered it.",
-        }),
-      ),
-      el(
-        "div",
-        {},
-        el("h4", { text: "Undo risk, side by side" }),
-        el("div", { className: "compare" }, compareRow("This model", item.risk, item.risk, percent(item.risk)), rival),
-        detailFacts(item),
+        "header",
+        { className: "inspector-head" },
+        el("h3", { id: "inspector-title", text: item.display_title }),
+        close,
         el(
           "p",
-          { className: "detail-caption" },
-          el("a", { href: item.article_url, target: "_blank", rel: "noopener noreferrer" }, "Open article", el("span", { "aria-hidden": "true", text: " ↗" })),
+          { className: "inspector-links" },
+          outsideLink(item.article_url, "Open article"),
+          outsideLink(item.diff_url, "View on Wikipedia"),
+          el("span", { className: "revision", text: `Revision ${item.rev_id}` }),
         ),
       ),
+      parts.timeline,
+      parts.problem,
+      el(
+        "section",
+        {},
+        el("h4", { text: "Our model vs. Wikipedia's AI" }),
+        parts.comparison,
+        el("p", { className: "caption", text: reach }),
+      ),
+      el(
+        "section",
+        {},
+        el("h4", {}, "What pushed the risk up or down ", explainButton("shap", "What is TreeSHAP?")),
+        el("p", { className: "reason", text: item.reason }),
+        factorList(item.top_factors),
+        el("p", { className: "caption", text: "Red bars pushed undo risk up; green bars pulled it down." }),
+      ),
+      el("section", {}, el("h4", { text: "What the edit changed" }), parts.diff),
     );
+    updateInspector(parts, item);
+    return parts;
   }
 
-  function closeDetail({ restoreFocus = false } = {}) {
-    if (state.openRev === null) return;
-    const rev = state.openRev;
-    state.openRev = null;
-    ui.body.querySelector(".detail-row")?.remove();
-    const row = ui.body.querySelector(`.row[data-rev="${rev}"]`);
-    if (!row) return;
-    row.classList.remove("is-open");
-    const toggle = row.querySelector(".row-toggle");
-    toggle.setAttribute("aria-expanded", "false");
-    if (restoreFocus) toggle.focus();
+  function updateInspector(parts, item) {
+    renderTimeline(parts, item);
+    parts.comparison.replaceChildren(...modelComparison(item));
   }
 
-  async function openDetail(rev, { refetch = true } = {}) {
-    if (state.openRev !== null && state.openRev !== rev) closeDetail();
-    const row = ui.body.querySelector(`.row[data-rev="${rev}"]`);
-    const item = state.items.find((candidate) => candidate.rev_id === rev);
-    if (!row || !item) return;
-    state.openRev = rev;
+  function renderTimeline(parts, item) {
+    setText(parts.timeline, `Saved ${ago(item.edit_at)} · Scored in ${lag(item.latency_ms)} · ${outcomeText(item)}`);
+    parts.timeline.title = `Saved ${utc(item.edit_at)}`;
+  }
+
+  function placeInspector() {
+    const wide = wideLayout.matches;
+    ui.side.hidden = !wide || state.items.length === 0;
+    ui.workspace.classList.toggle("has-side", !ui.side.hidden);
+    ui.placeholder.hidden = state.inspector !== null;
     ui.body.querySelector(".detail-row")?.remove();
-    row.classList.add("is-open");
-    row.querySelector(".row-toggle").setAttribute("aria-expanded", "true");
-    const cell = el("td", { colspan: 6 }, buildDetail(item));
-    const detailRow = el("tr", { className: "detail-row" }, cell);
-    row.after(detailRow);
-    if (!refetch) return;
-    try {
-      const fresh = await fetchJSON(`/api/edits/${rev}`);
-      if (state.openRev !== rev || !detailRow.isConnected) return;
-      Object.assign(item, fresh);
-      cell.replaceChildren(buildDetail(item));
-    } catch (error) {
-      if (state.openRev !== rev || !detailRow.isConnected) return;
-      cell.querySelector(".detail")?.append(
-        el("p", { className: "detail-caption", text: `Could not load the latest outcome (${error.message}).` }),
+    if (!state.inspector) return;
+    if (wide) {
+      if (state.inspector.node.parentNode !== ui.side) ui.side.append(state.inspector.node);
+    } else {
+      rowFor(state.openRev).after(
+        el("tr", { className: "detail-row" }, el("td", { colspan: 5 }, state.inspector.node)),
       );
     }
   }
 
-  function toggleDetail(rev) {
-    if (state.openRev === rev) closeDetail({ restoreFocus: true });
-    else openDetail(rev);
+  function markRow(rev, open) {
+    const row = rowFor(rev);
+    if (!row) return;
+    const toggle = row.querySelector(".row-toggle");
+    row.classList.toggle("is-open", open);
+    toggle.setAttribute("aria-expanded", String(open));
+    if (open) toggle.setAttribute("aria-controls", "inspector");
+    else toggle.removeAttribute("aria-controls");
+  }
+
+  function clearInspector() {
+    stopDiff();
+    if (state.openRev !== null) markRow(state.openRev, false);
+    state.inspector?.node.remove();
+    state.inspector = null;
+    state.openRev = null;
+    if (explaining && !explaining.isConnected) closeExplainer();
+  }
+
+  function closeEdit({ restoreFocus = false } = {}) {
+    if (state.openRev === null) return;
+    const row = rowFor(state.openRev);
+    clearInspector();
+    placeInspector();
+    if (restoreFocus) row?.querySelector(".row-toggle").focus();
+  }
+
+  function openEdit(rev, { stepping = false } = {}) {
+    const row = rowFor(rev);
+    const item = itemFor(rev);
+    if (!row || !item) return;
+    const top = row.getBoundingClientRect().top;
+    clearInspector();
+    state.openRev = rev;
+    state.inspector = buildInspector(item);
+    markRow(rev, true);
+    placeInspector();
+    ui.side.scrollTop = 0;
+    // Closing a drawer above this row would pull the row away from the pointer.
+    window.scrollBy({ top: row.getBoundingClientRect().top - top, behavior: "instant" });
+    if (stepping) {
+      row.querySelector(".row-toggle").focus({ preventScroll: true });
+      row.scrollIntoView({ block: "nearest" });
+    }
+    loadDiff(item, state.inspector.diff, stepping ? DIFF_STEP_DELAY_MS : 0);
+    if (!stepping) refreshOpenEdit();
+  }
+
+  async function refreshOpenEdit() {
+    const open = state.inspector;
+    const item = itemFor(state.openRev);
+    if (!open || !item) return;
+    try {
+      const fresh = await fetchJSON(`/api/edits/${item.rev_id}`);
+      if (state.inspector !== open) return;
+      Object.assign(item, fresh);
+      patchRow(rowFor(item.rev_id), item);
+      updateInspector(open, item);
+      open.problem.hidden = true;
+    } catch (error) {
+      if (state.inspector !== open) return;
+      open.problem.textContent = `Could not check for a newer outcome (${error.message}).`;
+      open.problem.hidden = false;
+    }
+  }
+
+  const diffs = new Map();
+  let diffRequest = null;
+
+  function cachedDiff(rev) {
+    const diff = diffs.get(rev);
+    if (diff) {
+      diffs.delete(rev);
+      diffs.set(rev, diff);
+    }
+    return diff;
+  }
+
+  function rememberDiff(rev, diff) {
+    diffs.set(rev, diff);
+    if (diffs.size > DIFF_CACHE_SIZE) diffs.delete(diffs.keys().next().value);
+  }
+
+  function stopDiff() {
+    const request = diffRequest;
+    diffRequest = null;
+    request?.abort();
+  }
+
+  async function loadDiff(item, holder, delay) {
+    stopDiff();
+    const cached = cachedDiff(item.rev_id);
+    if (cached) {
+      renderDiff(holder, item, cached);
+      return;
+    }
+    holder.setAttribute("aria-busy", "true");
+    holder.replaceChildren(el("p", { className: "diff-note", text: "Loading the diff from Wikipedia…" }));
+
+    const request = new AbortController();
+    diffRequest = request;
+    let timer = null;
+    try {
+      if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+      if (diffRequest !== request) return;
+      timer = setTimeout(() => request.abort(), DIFF_TIMEOUT_MS);
+      const diff = await fetchDiff(item.rev_id, request.signal);
+      if (diff) rememberDiff(item.rev_id, diff);
+      if (diffRequest !== request) return;
+      if (diff) renderDiff(holder, item, diff);
+      else renderDiffProblem(holder, item, "Wikipedia has no diff to show for this revision. It may have been deleted or hidden.");
+    } catch {
+      if (diffRequest !== request) return;
+      renderDiffProblem(holder, item, "The diff could not be loaded from Wikipedia just now.", {
+        retry: () => loadDiff(item, holder, 0),
+      });
+    } finally {
+      clearTimeout(timer);
+      if (diffRequest === request) diffRequest = null;
+    }
+  }
+
+  // Returns null when Wikipedia answers but the revision is gone. Other failures throw.
+  async function fetchDiff(rev, signal) {
+    const response = await fetch(
+      `https://en.wikipedia.org/w/api.php?action=compare&fromrev=${rev}&torelative=prev&prop=diff&format=json&formatversion=2&origin=*`,
+      { signal },
+    );
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const answer = await response.json();
+    if (typeof answer.compare?.body === "string") return readDiff(answer.compare.body);
+    if (["nosuchrevid", "missingcontent"].includes(answer.error?.code) || !answer.error) return null;
+    throw new Error(answer.error.code);
+  }
+
+  // The parsed page is never shown. Only its text is read, and the visible lines are built from it.
+  function readDiff(body) {
+    const page = new DOMParser().parseFromString(`<table>${body}</table>`, "text/html");
+    const lines = [];
+    for (const row of page.querySelectorAll("tr")) {
+      const place = row.querySelector(".diff-lineno");
+      const removed = row.querySelector(".diff-deletedline");
+      const added = row.querySelector(".diff-addedline");
+      const context = row.querySelector(".diff-context");
+      if (place) lines.push({ kind: "place", pieces: [{ text: place.textContent.trim().replace(/:$/, "") }] });
+      if (removed) lines.push({ kind: "removed", pieces: readPieces(removed) });
+      if (added) lines.push({ kind: "added", pieces: readPieces(added) });
+      if (context && context.textContent.trim()) lines.push({ kind: "context", pieces: readPieces(context) });
+    }
+    return shortenDiff(lines);
+  }
+
+  function readPieces(cell) {
+    const pieces = [];
+    for (const node of (cell.querySelector("div") || cell).childNodes) {
+      if (node.textContent) pieces.push({ text: node.textContent, changed: ["INS", "DEL"].includes(node.nodeName) });
+    }
+    return pieces;
+  }
+
+  const isChange = (line) => line.kind === "added" || line.kind === "removed";
+
+  // Cuts at a space when there is one. Otherwise a slice can halve an emoji, so that half is dropped.
+  const firstPart = (text, size) => text.slice(0, size).replace(/(\S)\s+\S*$|[\uD800-\uDBFF]$/, "$1");
+  const lastPart = (text, size) => text.slice(-size).replace(/^\S*\s+(\S)|^[\uDC00-\uDFFF]/, "$1");
+
+  function shortenDiff(lines) {
+    const total = lines.filter(isChange).length;
+    const diff = { lines: [], total, shown: Math.min(total, DIFF_MAX_CHANGES), cut: total > DIFF_MAX_CHANGES };
+    let changes = 0;
+    for (const line of lines) {
+      if (isChange(line) && ++changes > DIFF_MAX_CHANGES) break;
+      const pieces = shortenPieces(line);
+      if (pieces.some((piece) => piece.cut)) diff.cut = true;
+      diff.lines.push({ kind: line.kind, pieces });
+    }
+    while (diff.lines.length && !isChange(diff.lines.at(-1)) && total > DIFF_MAX_CHANGES) diff.lines.pop();
+    return diff;
+  }
+
+  // One line of wikitext is often a whole paragraph, so keep only the words around each change.
+  function shortenPieces({ kind, pieces }) {
+    const marked = pieces.some((piece) => piece.changed);
+    return pieces.map((piece, index) => {
+      const { text, changed } = piece;
+      if (changed || !marked) {
+        const room = kind === "context" ? DIFF_KEEP_CONTEXT : DIFF_KEEP_CHANGED;
+        return text.length > room ? { text: `${firstPart(text, room)}…`, changed, cut: true } : piece;
+      }
+      const before = index === 0 ? "" : firstPart(text, DIFF_KEEP_AROUND);
+      const after = index === pieces.length - 1 ? "" : lastPart(text, DIFF_KEEP_AROUND);
+      return text.length > before.length + after.length + 20 ? { text: `${before}${before && " "}…${after && " "}${after}`, changed, cut: true } : piece;
+    });
+  }
+
+  const DIFF_MARKS = { added: ["+", "Added: ", "ins"], removed: ["−", "Removed: ", "del"], context: ["", "", "span"] };
+
+  function diffLine({ kind, pieces }) {
+    if (kind === "place") return el("p", { className: "diff-place", text: pieces[0].text });
+    const [mark, spoken, tag] = DIFF_MARKS[kind];
+    const blank = !pieces.some((piece) => piece.text.trim());
+    return el(
+      "p",
+      { className: `diff-line ${kind}` },
+      el("span", { className: "diff-mark", "aria-hidden": "true", text: mark }),
+      el(
+        "span",
+        { className: "diff-text" },
+        el("span", { className: "visually-hidden", text: spoken }),
+        blank ? el("span", { className: "diff-blank", text: "blank line" }) : null,
+        ...pieces.map(({ text, changed }) => el(changed ? tag : "span", { text })),
+      ),
+    );
+  }
+
+  function renderDiff(holder, item, diff) {
+    holder.removeAttribute("aria-busy");
+    if (!diff.total) {
+      renderDiffProblem(holder, item, "Wikipedia shows no change to the article's text for this edit.");
+      return;
+    }
+    const hidden = diff.total - diff.shown;
+    holder.replaceChildren(el("div", { className: "diff-lines" }, ...diff.lines.map(diffLine)));
+    if (!diff.cut) return;
+    holder.append(
+      el(
+        "p",
+        { className: "diff-note" },
+        hidden > 0 ? `First ${diff.shown} of ${count(diff.total)} changed lines. ` : "Long lines are shortened. ",
+        outsideLink(item.diff_url, "Full diff on Wikipedia"),
+      ),
+    );
+  }
+
+  function renderDiffProblem(holder, item, text, { retry = null } = {}) {
+    holder.removeAttribute("aria-busy");
+    const note = el("p", { className: "diff-note" }, `${text} `, outsideLink(item.diff_url, "Open diff on Wikipedia"));
+    holder.replaceChildren(note);
+    if (!retry) return;
+    const button = el("button", { type: "button", className: "button button-small", text: "Try again" });
+    button.addEventListener("click", retry);
+    holder.append(button);
+  }
+
+  // Shows a mark's numbers on hover, tap or focus. Tab reaches the chart once; Left and Right move
+  // between marks.
+  function readable(marks, { show, hide }) {
+    const select = (index) => {
+      marks.forEach((mark, other) => mark.setAttribute("tabindex", other === index ? "0" : "-1"));
+      marks[index].focus();
+    };
+    marks.forEach((mark, index) => {
+      mark.setAttribute("tabindex", index === 0 ? "0" : "-1");
+      mark.addEventListener("pointerenter", () => show(index));
+      mark.addEventListener("pointerleave", () => {
+        const focused = marks.indexOf(document.activeElement);
+        if (focused === -1) hide();
+        else show(focused);
+      });
+      mark.addEventListener("focus", () => show(index));
+      mark.addEventListener("blur", hide);
+      mark.addEventListener("keydown", (event) => {
+        const target = {
+          ArrowLeft: index - 1,
+          ArrowRight: index + 1,
+          Home: 0,
+          End: marks.length - 1,
+        }[event.key];
+        if (target === undefined) return;
+        event.preventDefault();
+        select(clamp(target, 0, marks.length - 1));
+      });
+    });
+  }
+
+  function createActivityChart(holder) {
+    const slot = 22;
+    const height = 48;
+    const buckets = 12;
+    const tip = el("div", { className: "tooltip", hidden: true });
+    const marks = Array.from({ length: buckets }, (_, index) =>
+      svg(
+        "g",
+        { className: "mark", role: "img" },
+        svg("rect", { className: "hit", x: index * slot, y: 0, width: slot, height }),
+        svg("rect", { className: "fill-scored", x: index * slot + 3, width: slot - 6 }),
+        svg("rect", { className: "fill-flagged", x: index * slot + 3, width: slot - 6 }),
+      ),
+    );
+    let activity = [];
+    let active = null;
+
+    const show = (index) => {
+      active = index;
+      const bucket = activity[index];
+      if (!bucket) return;
+      tip.replaceChildren(
+        el("strong", { text: `${count(bucket.total)} scored, ${count(bucket.flagged)} flagged` }),
+        el("span", { text: `${count(bucket.undone)} undone so far` }),
+        el("span", { text: `${clock(bucket.start)} to ${clock(bucket.start + 300)} UTC` }),
+      );
+      tip.style.setProperty("--at", `${((index + 0.5) / buckets) * 100}%`);
+      tip.hidden = false;
+      marks.forEach((mark, other) => mark.classList.toggle("is-active", other === index));
+    };
+    const hide = () => {
+      active = null;
+      tip.hidden = true;
+      marks.forEach((mark) => mark.classList.remove("is-active"));
+    };
+    readable(marks, { show, hide });
+    holder.replaceChildren(
+      svg(
+        "svg",
+        { viewBox: `0 0 ${slot * buckets} ${height + 1}`, role: "group", "aria-label": "Edits scored and flagged in each five minutes of the last hour" },
+        ...marks,
+        svg("line", { className: "axis", x1: 0, x2: slot * buckets, y1: height + 0.5, y2: height + 0.5 }),
+      ),
+      el("div", { className: "activity-axis", "aria-hidden": "true" }, el("span", { text: "60 min ago" }), el("span", { text: "now" })),
+      tip,
+    );
+
+    return (fresh) => {
+      activity = fresh;
+      const most = Math.max(1, ...fresh.map((bucket) => bucket.total));
+      const tall = (value) => (value > 0 ? Math.max((value / most) * (height - 2), 2) : 0);
+      fresh.forEach((bucket, index) => {
+        const mark = marks[index];
+        const [, scored, flagged] = mark.children;
+        const flaggedHeight = tall(bucket.flagged);
+        const gap = flaggedHeight && bucket.total > bucket.flagged ? 1.5 : 0;
+        const scoredHeight = Math.max(tall(bucket.total) - flaggedHeight - gap, 0);
+        flagged.setAttribute("height", flaggedHeight);
+        flagged.setAttribute("y", height - flaggedHeight);
+        scored.setAttribute("height", scoredHeight);
+        scored.setAttribute("y", height - flaggedHeight - gap - scoredHeight);
+        mark.setAttribute(
+          "aria-label",
+          `${clock(bucket.start)} to ${clock(bucket.start + 300)} UTC: ${count(bucket.total)} scored, ${count(bucket.flagged)} flagged, ${count(bucket.undone)} undone so far`,
+        );
+      });
+      if (active !== null) show(active);
+    };
+  }
+
+  // Charts are drawn at their real pixel width, so their text stays the same size on a phone.
+  function chartBlock({ title, legend, idle, draw }) {
+    const readout = el("p", { className: "readout is-idle", text: idle });
+    const plot = el("div", { className: "plot" });
+    let drawnWidth = 0;
+    new ResizeObserver(([entry]) => {
+      const width = Math.round(entry.contentRect.width);
+      if (width === 0 || width === drawnWidth) return;
+      drawnWidth = width;
+      const { node, marks, texts } = draw(width);
+      const read = (active) => {
+        readout.textContent = texts[active] ?? idle;
+        readout.classList.toggle("is-idle", active === null);
+        marks.forEach((mark, index) => mark.classList.toggle("is-active", index === active));
+      };
+      readable(marks, { show: read, hide: () => read(null) });
+      plot.replaceChildren(node);
+    }).observe(plot);
+    return el("div", { className: "comparison" }, el("h4", { text: title }), legend, plot, readout);
+  }
+
+  function chartLegend(...entries) {
+    return el(
+      "p",
+      { className: "legend" },
+      ...entries.map(([className, text]) =>
+        el("span", { className: "legend-item" }, el("span", { className: `swatch ${className}` }), text),
+      ),
+    );
+  }
+
+  function axisLines(ticks, format, { left, right, y }) {
+    return ticks.flatMap((tick) => [
+      svg("line", { className: tick === 0 ? "axis" : "grid", x1: left, x2: right, y1: y(tick), y2: y(tick) }),
+      svg("text", { className: "tick", x: left - 8, y: y(tick) + 4, "text-anchor": "end", text: format(tick) }),
+    ]);
+  }
+
+  function columnPath(x, base, width, top) {
+    const round = Math.min(3, base - top);
+    return `M${x},${base}V${top + round}q0,${-round} ${round},${-round}h${width - 2 * round}q${round},0 ${round},${round}V${base}Z`;
+  }
+
+  function weeksChart(weeks) {
+    const draw = (width) => {
+      const height = 190;
+      const left = 32;
+      const right = width - 4;
+      const top = 10;
+      const base = height - 24;
+      const step = 0.2;
+      const steps = Math.ceil(Math.max(...weeks.flatMap(({ pair }) => [pair.ours, pair.rival])) / step);
+      const y = (value) => base - (value / (steps * step)) * (base - top);
+      const slot = (right - left) / weeks.length;
+      const bar = Math.min(24, slot * 0.3);
+      const marks = weeks.map(({ week, pair }, index) => {
+        const middle = left + slot * (index + 0.5);
+        return svg(
+          "g",
+          {
+            className: "mark",
+            role: "img",
+            "aria-label": `Week ${week}: our model ${decimal(pair.ours)}, Wikipedia's AI ${decimal(pair.rival)}`,
+          },
+          svg("rect", { className: "hit", x: left + slot * index, y: top, width: slot, height: height - top }),
+          svg("path", { className: "fill-ours", d: columnPath(middle - bar - 1, base, bar, y(pair.ours)) }),
+          svg("path", { className: "fill-rival", d: columnPath(middle + 1, base, bar, y(pair.rival)) }),
+          svg("text", { className: "tick", x: middle, y: height - 6, "text-anchor": "middle", text: `Week ${week}` }),
+        );
+      });
+      const ticks = Array.from({ length: steps + 1 }, (_, index) => index * step);
+      return {
+        node: svg(
+          "svg",
+          { width, height, viewBox: `0 0 ${width} ${height}`, role: "group", "aria-label": "PR-AUC of both models in each test week" },
+          ...axisLines(ticks, (tick) => tick.toFixed(1), { left, right, y }),
+          ...marks,
+        ),
+        marks,
+        texts: weeks.map(
+          ({ week, pair }) =>
+            `Week ${week}: our model ${decimal(pair.ours)}, Wikipedia's AI ${decimal(pair.rival)}, a lead of ${decimal(pair.ours - pair.rival)}`,
+        ),
+      };
+    };
+    return chartBlock({
+      title: "Ranking score (PR-AUC), week by week",
+      legend: chartLegend(["", "Our model"], ["rival", "Wikipedia's AI"]),
+      idle: "Hover or tap a week to see its exact scores.",
+      draw,
+    });
+  }
+
+  function calibrationChart(bands) {
+    const texts = bands.map(
+      (band) => `Predicted ${percent(band.predicted)} → ${percent(band.actual)} actually undone (${count(band.edits)} edits)`,
+    );
+    const draw = (width) => {
+      const height = clamp(Math.round(width * 0.62), 210, 280);
+      const left = 42;
+      const right = width - 10;
+      const top = 10;
+      const base = height - 40;
+      const x = (value) => left + value * (right - left);
+      const y = (value) => base - value * (base - top);
+      const ticks = [0, 0.25, 0.5, 0.75, 1];
+      const edges = [0, ...bands.slice(1).map((band, index) => (band.predicted + bands[index].predicted) / 2), 1];
+      const marks = bands.map((band, index) =>
+        svg(
+          "g",
+          { className: "mark", role: "img", "aria-label": texts[index] },
+          svg("rect", {
+            className: "hit",
+            x: x(edges[index]),
+            y: top,
+            width: x(edges[index + 1]) - x(edges[index]),
+            height: base - top,
+          }),
+          svg("circle", { className: "dot", cx: x(band.predicted), cy: y(band.actual), r: 4.5 }),
+        ),
+      );
+      return {
+        node: svg(
+          "svg",
+          { width, height, viewBox: `0 0 ${width} ${height}`, role: "group", "aria-label": "Predicted risk against the share of edits actually undone" },
+          ...axisLines(ticks, (tick) => percent(tick), { left, right, y }),
+          ...ticks.map((tick) =>
+            svg("text", { className: "tick", x: x(tick), y: base + 17, "text-anchor": tick === 1 ? "end" : "middle", text: percent(tick) }),
+          ),
+          svg("text", { className: "tick", x: (left + right) / 2, y: height - 5, "text-anchor": "middle", text: "Predicted risk" }),
+          svg("line", { className: "perfect", x1: x(0), y1: y(0), x2: x(1), y2: y(1) }),
+          svg("polyline", { className: "curve", points: bands.map((band) => `${x(band.predicted)},${y(band.actual)}`).join(" ") }),
+          ...marks,
+        ),
+        marks,
+        texts,
+      };
+    };
+    return chartBlock({
+      title: "Predicted risk vs. share actually undone",
+      legend: chartLegend(["line", "Our model"], ["dashed", "A perfect match"]),
+      idle: "Hover or tap a dot to see its exact numbers.",
+      draw,
+    });
+  }
+
+  function renderPulse(live) {
+    setText(ui.scored, count(live.predictions));
+    setText(ui.flagged, count(live.flagged));
+    setText(ui.flaggedNote, live.predictions ? `${percent(live.flagged / live.predictions)} of scored edits` : "of scored edits");
+    setText(ui.undone, count(live.undone_total));
+    setText(ui.speed, lag(live.median_latency_ms));
   }
 
   function renderCounts(live) {
@@ -426,11 +1128,11 @@
   }
 
   function metricTable(rows) {
-    const body = el("tbody");
-    for (const [label, value] of rows) {
-      body.append(el("tr", {}, el("th", { scope: "row", text: label }), el("td", { text: value })));
-    }
-    return el("table", { className: "metric-table" }, body);
+    return el(
+      "table",
+      { className: "metric-table" },
+      el("tbody", {}, ...rows.map(([label, value]) => el("tr", {}, el("th", { scope: "row", text: label }), el("td", { text: value })))),
+    );
   }
 
   function renderLive(live) {
@@ -468,11 +1170,11 @@
         el(
           "div",
           { className: "comparison" },
-          el("h4", { text: `Against Wikipedia's AI on ${count(live.paired_with_rival)} graded edits both scored` }),
-          compareRow("This model", live.ours_paired_pr_auc, live.ours_paired_pr_auc),
-          compareRow("Wikipedia's AI", live.rival_pr_auc, live.rival_pr_auc, null, true),
+          el("h4", { text: `Ranking score on ${count(live.paired_with_rival)} graded edits both models scored` }),
+          compareRow("Our model", live.ours_paired_pr_auc, decimal(live.ours_paired_pr_auc)),
+          compareRow("Wikipedia's AI", live.rival_pr_auc, decimal(live.rival_pr_auc), true),
           el("p", {
-            className: "note",
+            className: "caption",
             text: `At half the undone edits caught: ${count(live.false_alarms_at_50_recall_ours)} false alarms vs ${count(live.false_alarms_at_50_recall_rival)}.`,
           }),
         ),
@@ -494,64 +1196,44 @@
       "div",
       { className: "comparison" },
       el("h4", { text: title }),
-      compareRow("This model", pair.ours, pair.ours / scale, format(pair.ours)),
-      compareRow("Wikipedia's AI", pair.rival, pair.rival / scale, format(pair.rival), true),
-      note ? el("p", { className: "note", text: note }) : null,
+      compareRow("Our model", pair.ours / scale, format(pair.ours)),
+      compareRow("Wikipedia's AI", pair.rival / scale, format(pair.rival), true),
+      note ? el("p", { className: "caption", text: note }) : null,
     );
   }
 
-  function renderBacktest(board) {
-    if (!board || !board.pr_auc) {
-      ui.backtest.replaceChildren(
-        el("p", { className: "waiting", text: "The backtest results are not available on this server." }),
-      );
-      return;
-    }
-    const parts = [];
-    const weeks = (board.weeks || []).filter(Boolean);
-    const ahead = weeks.filter((week) => week.ours > week.rival).length;
-    const prNotes = [];
-    if (isNumber(board.edits_compared)) prNotes.push(`${count(board.edits_compared)} random October edits.`);
-    if (isNumber(board.junk_share)) prNotes.push(`Random guessing scores about ${decimal(board.junk_share, 2)}.`);
+  function backtestNumbers(board, weeks) {
+    const notes = [];
+    if (isNumber(board.edits_compared)) notes.push(`${count(board.edits_compared)} random October edits.`);
+    if (isNumber(board.junk_share)) notes.push(`Random guessing scores about ${decimal(board.junk_share, 2)}.`);
     if (board.lead_interval) {
-      prNotes.push(`Lead ${decimal(board.lead)}, 95% interval ${decimal(board.lead_interval[0])} to ${decimal(board.lead_interval[1])}.`);
+      notes.push(`Lead ${decimal(board.lead)}, 95% interval ${decimal(board.lead_interval[0])} to ${decimal(board.lead_interval[1])}.`);
     }
-    if (weeks.length) prNotes.push(`Ahead in ${ahead} of ${weeks.length} test weeks.`);
-
-    parts.push(
-      comparison("Ranking score (PR-AUC, 0 to 1)", board.pr_auc, 1, (v) => decimal(v), prNotes.join(" ")),
-      comparison("Flags that were right, catching half the undone edits", board.precision_at_50_recall, 1, (v) => percent(v, 1)),
-    );
+    if (weeks.length) {
+      const ahead = weeks.filter(({ pair }) => pair.ours > pair.rival).length;
+      notes.push(`Ahead in ${ahead} of ${weeks.length} test weeks.`);
+    }
     const alarms = board.false_alarms_at_50_recall;
-    if (alarms) {
-      parts.push(
-        comparison("False alarms, catching half the undone edits", alarms, Math.max(alarms.ours, alarms.rival), count, "Fewer is better."),
-      );
-    }
-    if (isNumber(board.label_agreement)) {
-      const checked = isNumber(board.label_edits_checked) ? ` on ${count(board.label_edits_checked)} random edits` : "";
-      parts.push(
+    const checked = isNumber(board.label_edits_checked) ? ` on ${count(board.label_edits_checked)} random edits` : "";
+    return [
+      comparison("Ranking score (PR-AUC, 0 to 1)", board.pr_auc, 1, (value) => decimal(value), notes.join(" ")),
+      comparison("Flags that were right, catching half the undone edits", board.precision_at_50_recall, 1, (value) => percent(value, 1)),
+      alarms && comparison("False alarms, catching half the undone edits", alarms, Math.max(alarms.ours, alarms.rival), count, "Fewer is better."),
+      isNumber(board.label_agreement) &&
         el(
           "div",
           { className: "comparison" },
           el("h4", { text: "Live labels agree with the edit history" }),
-          compareRow("Agreement", board.label_agreement, board.label_agreement, percent(board.label_agreement, 1)),
+          compareRow("Agreement", board.label_agreement, percent(board.label_agreement, 1)),
           el("p", {
-            className: "note",
+            className: "caption",
             text: `How often the live stream's "undone within 48h" label matched the one rebuilt from page history${checked}.`,
           }),
         ),
-      );
-    }
-    parts.push(
-      el(
-        "ul",
-        { className: "legend", "aria-hidden": "true" },
-        el("li", {}, el("span", { className: "swatch" }), "This model"),
-        el("li", {}, el("span", { className: "swatch rival" }), "Wikipedia's AI"),
-      ),
-    );
+    ].filter(Boolean);
+  }
 
+  function backtestLimits(board) {
     const limits = el("div", { className: "limits" }, el("p", { text: "These are results on past data, not the live run." }));
     if (isNumber(board.put_back_share)) {
       limits.append(
@@ -568,21 +1250,48 @@
       );
     }
     if (board.measured_at) limits.append(el("p", { text: `Measured ${board.measured_at}.` }));
-    parts.push(limits);
-    ui.backtest.replaceChildren(...parts.filter(Boolean));
+    return limits;
   }
+
+  function renderBacktest(board) {
+    const text = JSON.stringify(board);
+    if (text === state.backtestText) return;
+    state.backtestText = text;
+    if (!board || !board.pr_auc) {
+      ui.backtest.replaceChildren(
+        el("p", { className: "waiting", text: "The backtest results are not available on this server." }),
+      );
+      return;
+    }
+    const weeks = (board.weeks || []).map((pair, index) => ({ week: index + 1, pair })).filter(({ pair }) => pair);
+    const bands = board.calibration || [];
+    ui.backtest.replaceChildren(
+      el(
+        "div",
+        { className: "backtest-columns" },
+        el("div", {}, ...backtestNumbers(board, weeks)),
+        el("div", {}, weeks.length ? weeksChart(weeks) : null, bands.length ? calibrationChart(bands) : null),
+      ),
+      backtestLimits(board),
+    );
+  }
+
+  const updateActivity = createActivityChart(ui.activity);
 
   async function loadScoreboard() {
     try {
-      const data = await fetchJSON("/api/scoreboard");
+      const { live, backtest } = await fetchJSON("/api/scoreboard");
       state.errors.scoreboard = null;
-      if (isNumber(data.live.flag_cutoff) && data.live.flag_cutoff !== state.cutoff) {
-        state.cutoff = data.live.flag_cutoff;
-        if (state.items.length) renderQueue();
+      if (isNumber(live.flag_cutoff) && live.flag_cutoff !== state.cutoff) {
+        state.cutoff = live.flag_cutoff;
+        patchQueue(state.items);
       }
-      state.lastPredictionAt = data.live.last_prediction_at;
-      renderLive(data.live);
-      renderBacktest(data.backtest);
+      state.lastPredictionAt = live.last_prediction_at;
+      setText(ui.viewNote, VIEWS[state.view]());
+      renderPulse(live);
+      updateActivity(live.activity);
+      renderLive(live);
+      renderBacktest(backtest);
     } catch (error) {
       state.errors.scoreboard = error;
     }
@@ -590,8 +1299,10 @@
     showErrors();
   }
 
-  function refreshAll() {
-    return Promise.all([loadScoreboard(), loadQueue()]);
+  function refreshAll({ force = false } = {}) {
+    loadScoreboard();
+    loadQueue({ force });
+    refreshOpenEdit();
   }
 
   function schedule() {
@@ -607,52 +1318,192 @@
     state.paused = paused;
     ui.pause.setAttribute("aria-pressed", String(paused));
     ui.pause.textContent = paused ? "Resume updates" : "Pause updates";
+    if (!paused) refreshAll();
     schedule();
     renderFreshness();
     showErrors();
   }
 
+  function tick() {
+    renderFreshness();
+    for (const age of ui.body.querySelectorAll(".age")) setText(age, ago(Number(age.dataset.at)));
+    if (state.inspector) renderTimeline(state.inspector, itemFor(state.openRev));
+  }
+
+  function changeQueue() {
+    renderControls();
+    syncAddress();
+    loadQueue();
+  }
+
+  function selectView(view) {
+    if (view === state.view) return;
+    state.view = view;
+    changeQueue();
+  }
+
   let searchTimer = null;
-  function onControlsChanged({ debounce = false } = {}) {
+  function applySearch() {
     clearTimeout(searchTimer);
-    const apply = () => {
-      state.q = ui.search.value.trim();
-      state.sort = ui.sort.value;
-      state.flagged = $("flagged-only").checked;
-      state.openRev = null;
-      syncAddress();
-      loadQueue();
-    };
-    if (debounce) searchTimer = setTimeout(apply, SEARCH_DELAY_MS);
-    else apply();
+    const q = ui.search.value.trim();
+    if (q === state.q) return;
+    state.q = q;
+    changeQueue();
+  }
+
+  function ledgerInView() {
+    const { top, bottom } = ui.ledger.getBoundingClientRect();
+    return !ui.ledger.hidden && bottom > 0 && top < window.innerHeight;
+  }
+
+  function stepRow(delta) {
+    const rows = [...ui.body.querySelectorAll(".row")];
+    if (!rows.length) return false;
+    const current = rows.indexOf(rowFor(state.openRev) || document.activeElement?.closest?.(".row"));
+    const firstVisible = rows.findIndex((row) => row.getBoundingClientRect().top >= 0);
+    const next = current === -1 ? Math.max(firstVisible, 0) : current + delta;
+    if (next < 0 || next >= rows.length) return false;
+    openEdit(Number(rows[next].dataset.rev), { stepping: true });
+    return true;
+  }
+
+  // On wide screens the open edit sits beside the table. Tab still visits it right after its row,
+  // the same order as the inline layout.
+  function bridgeTab(event) {
+    if (!state.inspector || !wideLayout.matches) return;
+    const row = rowFor(state.openRev);
+    const inside = [...state.inspector.node.querySelectorAll("a[href], button")];
+    const rowLink = row.querySelector(".diff-link");
+    const nextToggle = row.nextElementSibling?.querySelector(".row-toggle");
+    let target = null;
+    if (event.shiftKey) {
+      if (event.target === inside[0]) target = rowLink;
+      else if (event.target === nextToggle) target = inside.at(-1);
+    } else if (event.target === rowLink) {
+      target = inside[0];
+    } else if (event.target === inside.at(-1)) {
+      target = nextToggle;
+    }
+    if (!target) return;
+    event.preventDefault();
+    target.focus();
+  }
+
+  let explaining = null;
+
+  function placeExplainer() {
+    if (!explaining) return;
+    const anchor = explaining.getBoundingClientRect();
+    if (anchor.bottom < 0 || anchor.top > window.innerHeight) {
+      closeExplainer();
+      return;
+    }
+    const { offsetWidth: width, offsetHeight: height } = ui.explainer;
+    const room = document.documentElement.clientWidth;
+    const below = anchor.bottom + 8;
+    const fits = below + height <= window.innerHeight - 8;
+    ui.explainer.style.left = `${clamp(anchor.left + anchor.width / 2 - width / 2, 12, room - width - 12)}px`;
+    ui.explainer.style.top = `${fits ? below : anchor.top - height - 8}px`;
+  }
+
+  function openExplainer(button) {
+    closeExplainer();
+    explaining = button;
+    button.setAttribute("aria-expanded", "true");
+    button.setAttribute("aria-describedby", "explainer");
+    ui.explainer.textContent = EXPLANATIONS[button.dataset.explain];
+    ui.explainer.hidden = false;
+    placeExplainer();
+  }
+
+  function closeExplainer() {
+    if (!explaining) return;
+    explaining.setAttribute("aria-expanded", "false");
+    explaining.removeAttribute("aria-describedby");
+    explaining = null;
+    ui.explainer.hidden = true;
+  }
+
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest(".explain");
+    if (button && button !== explaining) openExplainer(button);
+    else if (button || !event.target.closest(".explainer")) closeExplainer();
+  });
+  document.addEventListener("focusin", (event) => {
+    if (explaining && event.target !== explaining) closeExplainer();
+  });
+  window.addEventListener("scroll", placeExplainer, { capture: true, passive: true });
+  window.addEventListener("resize", placeExplainer);
+
+  document.addEventListener("keydown", (event) => {
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "Escape") {
+      if (explaining) {
+        const button = explaining;
+        closeExplainer();
+        button.focus();
+      } else if (!(event.target === ui.search && ui.search.value)) {
+        closeEdit({ restoreFocus: true });
+      }
+      return;
+    }
+    if (event.key === "Tab") {
+      bridgeTab(event);
+      return;
+    }
+    const delta = { j: 1, J: 1, ArrowDown: 1, k: -1, K: -1, ArrowUp: -1 }[event.key];
+    if (!delta || event.target.closest?.("input, select, textarea")) return;
+    const isArrow = event.key.startsWith("Arrow");
+    if (isArrow && (event.target.closest?.(".inspector") || !ledgerInView())) return;
+    if (stepRow(delta)) event.preventDefault();
+  });
+
+  for (const [index, tab] of ui.tabs.entries()) {
+    tab.addEventListener("click", () => selectView(tab.dataset.view));
+    tab.addEventListener("keydown", (event) => {
+      const target = {
+        ArrowLeft: index - 1,
+        ArrowRight: index + 1,
+        Home: 0,
+        End: ui.tabs.length - 1,
+      }[event.key];
+      if (target === undefined) return;
+      event.preventDefault();
+      const next = ui.tabs.at(target % ui.tabs.length);
+      selectView(next.dataset.view);
+      next.focus();
+    });
   }
 
   ui.controls.addEventListener("submit", (event) => {
     event.preventDefault();
-    onControlsChanged();
+    applySearch();
   });
-  ui.search.addEventListener("input", () => onControlsChanged({ debounce: true }));
-  ui.sort.addEventListener("change", () => onControlsChanged());
-  for (const radio of ui.controls.querySelectorAll('input[name="flagged"]')) {
-    radio.addEventListener("change", () => onControlsChanged());
-  }
+  ui.search.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(applySearch, SEARCH_DELAY_MS);
+  });
+  ui.sort.addEventListener("change", () => {
+    state.sorts[sortSlot()] = ui.sort.value;
+    changeQueue();
+  });
 
   ui.body.addEventListener("click", (event) => {
     if (event.target.closest("a, .detail-row")) return;
     const row = event.target.closest(".row");
-    if (row) toggleDetail(Number(row.dataset.rev));
+    if (!row) return;
+    const rev = Number(row.dataset.rev);
+    if (state.openRev === rev) closeEdit({ restoreFocus: true });
+    else openEdit(rev);
   });
-
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && state.openRev !== null) closeDetail({ restoreFocus: true });
-  });
-
+  wideLayout.addEventListener("change", placeInspector);
+  ui.updates.addEventListener("click", showPending);
   ui.pause.addEventListener("click", () => setPaused(!state.paused));
-  ui.refresh.addEventListener("click", () => refreshAll());
+  ui.refresh.addEventListener("click", () => refreshAll({ force: true }));
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && !state.paused) refreshAll();
   });
-  setInterval(renderFreshness, 5000);
+  setInterval(tick, TICK_MS);
 
   readAddress();
   refreshAll();

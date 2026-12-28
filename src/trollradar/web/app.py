@@ -9,7 +9,6 @@ import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -160,15 +159,27 @@ def create_app(
     @app.get("/api/queue")
     def queue(
         request: Request,
-        sort: Literal["views_at_risk", "risk", "recent"] = "views_at_risk",
+        sort: queries.Sort = "views_at_risk",
         flagged: bool = True,
+        view: queries.View | None = None,
         q: str = Query("", max_length=200),
         limit: int = Query(50, ge=1, le=200),
     ) -> dict:
         items = queries.queue_items(
-            current_store(request), sort=sort, flagged_only=flagged, query=q, limit=limit
+            current_store(request),
+            sort=sort,
+            flagged_only=flagged,
+            view=view,
+            query=q,
+            limit=limit,
         )
-        return {"items": items, "sort": sort, "flagged_only": flagged, "query": q.strip()}
+        return {
+            "items": items,
+            "sort": sort,
+            "view": view or ("flagged" if flagged else "all"),
+            "flagged_only": flagged,
+            "query": q.strip(),
+        }
 
     @app.get("/api/edits/{rev_id:int}")
     def edit(request: Request, rev_id: int) -> dict:

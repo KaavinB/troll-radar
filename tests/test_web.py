@@ -14,7 +14,7 @@ from trollradar.live.records import OutcomeRecord, PredictionRecord, RivalRecord
 from trollradar.live.store import InMemoryPredictionStore, PostgresStore
 from trollradar.training.rival import MODEL as RIVAL_MODEL
 from trollradar.web.app import STATIC_DIR, create_app
-from trollradar.web.queries import backtest_scoreboard
+from trollradar.web.queries import backtest_scoreboard, live_scoreboard
 
 START = 1_790_000_000
 POSTGRES_DSN = os.environ.get(
@@ -150,9 +150,18 @@ def test_page_has_specific_metadata(page_client):
 
 @pytest.mark.parametrize("name", ["index.html", "app.js"])
 def test_public_copy_never_labels_editors(name):
-    text = (STATIC_DIR / name).read_text().replace("Troll Radar", "").lower()
+    text = (STATIC_DIR / name).read_text()
+    for allowed in ("Troll Radar", "AbortController"):
+        text = text.replace(allowed, "")
 
-    assert [word for word in BANNED_WORDS if word in text] == []
+    assert [word for word in BANNED_WORDS if word in text.lower()] == []
+
+
+def test_script_never_writes_markup_from_strings():
+    script = (STATIC_DIR / "app.js").read_text()
+
+    unsafe = ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(")
+    assert [name for name in unsafe if name in script] == []
 
 
 def test_page_has_attribution_and_no_frozen_copyright_year(page_client):
@@ -173,6 +182,8 @@ def test_public_api_never_exposes_who_edited_or_undid(client, store):
         for path in (
             "/api/queue?flagged=false",
             "/api/queue?q=7",
+            "/api/queue?view=undone",
+            "/api/queue?view=disagreements&sort=disagreement",
             "/api/edits/7",
             "/api/scoreboard",
             "/api/health",
@@ -236,6 +247,85 @@ def test_queue_item_holds_only_public_fields(client, store):
 )
 def test_queue_sorts_and_filters_flagged(client, queue_store, params, expected):
     assert queue_ids(client, **params) == expected
+
+
+@pytest.fixture
+def compared_store(store):
+    # (rev_id, our risk, Wikipedia's AI risk, outcome)
+    edits = [
+        (1, 0.90, 0.80, None),
+        (2, 0.10, 0.70, undone(2)),
+        (3, 0.75, 0.25, undone(3, undo_stood=False)),
+        (4, 0.95, None, stood(4)),
+        (5, 0.25, 0.75, None),
+        (6, 0.20, None, undone(6, undone_by_cluebot=True)),
+    ]
+    for rev_id, risk, rival_risk, outcome in edits:
+        store.insert_prediction(prediction(rev_id, risk=risk, edit_at=START + rev_id))
+        if rival_risk is not None:
+            store.insert_rival_prediction(rival(rev_id, rival_risk))
+        if outcome is not None:
+            store.insert_outcome(outcome)
+    return store
+
+
+@pytest.mark.parametrize(
+    ("view", "expected"),
+    [
+        ("flagged", [4, 3, 1]),
+        ("undone", [6, 3, 2]),
+        ("disagreements", [5, 3, 2, 1]),
+        ("all", [6, 5, 4, 3, 2, 1]),
+    ],
+)
+@pytest.mark.parametrize("flagged", ["true", "false"])
+def test_queue_view_picks_the_rows_whatever_flagged_says(
+    client, compared_store, view, expected, flagged
+):
+    assert queue_ids(client, view=view, flagged=flagged, sort="recent") == expected
+
+
+def test_queue_sorts_by_disagreement_with_unscored_rows_last(client, compared_store):
+    assert queue_ids(client, view="all", sort="disagreement") == [2, 5, 3, 1, 6, 4]
+    assert queue_ids(client, sort="disagreement") == [3, 1, 4]
+
+
+def test_queue_view_combines_with_search_and_limit(client, compared_store):
+    assert queue_ids(client, view="undone", q="page_2") == [2]
+    assert queue_ids(client, view="undone", q="4") == []
+    assert queue_ids(client, view="disagreements", sort="disagreement", limit=2) == [2, 5]
+
+
+def test_disagreements_leave_out_failed_calls_to_wikipedias_ai(client, store):
+    store.insert_prediction(prediction(1))
+    store.insert_rival_prediction(rival(1, None))
+
+    assert queue_ids(client, view="disagreements") == []
+
+
+@pytest.mark.parametrize(
+    ("params", "view", "flagged_only"),
+    [
+        ({}, "flagged", True),
+        ({"flagged": "false"}, "all", False),
+        ({"view": "undone"}, "undone", True),
+        ({"view": "all", "flagged": "true"}, "all", True),
+    ],
+)
+def test_queue_response_names_the_view_beside_the_existing_keys(client, params, view, flagged_only):
+    body = client.get("/api/queue", params={**params, "q": " ann "}).json()
+
+    assert body == {
+        "items": [],
+        "sort": "views_at_risk",
+        "view": view,
+        "flagged_only": flagged_only,
+        "query": "ann",
+    }
+
+
+def test_queue_rejects_an_unknown_view(client):
+    assert client.get("/api/queue", params={"view": "nope"}).status_code == 422
 
 
 def test_queue_breaks_risk_ties_by_newest_edit(client, store):
@@ -384,6 +474,70 @@ def test_scoreboard_excludes_recent_early_undos_before_their_48h_window_ends(cli
     assert live["pr_auc"] is None
 
 
+def test_undone_total_counts_recent_undos_that_accuracy_leaves_out(store):
+    now = START + 72 * 3600
+    store.insert_prediction(prediction(1, risk=0.9, edit_at=START))
+    store.insert_outcome(undone(1))
+    store.insert_prediction(prediction(2, risk=0.8, edit_at=now - 600))
+    store.insert_outcome(undone(2))
+    store.insert_prediction(prediction(3, risk=0.7, edit_at=now - 300))
+
+    live = live_scoreboard(store, now=now)
+
+    assert (live["undone_total"], live["junk"], live["settled"]) == (2, 1, 1)
+    assert live["pr_auc"] is None
+
+
+def test_activity_on_an_empty_store_is_twelve_empty_buckets(client):
+    live = strict_json(client.get("/api/scoreboard").text)["live"]
+
+    starts = [bucket["start"] for bucket in live["activity"]]
+    assert live["undone_total"] == 0
+    assert starts == [starts[0] + 300 * index for index in range(12)]
+    assert [
+        (bucket["total"], bucket["flagged"], bucket["undone"]) for bucket in live["activity"]
+    ] == [(0, 0, 0)] * 12
+
+
+def test_activity_counts_the_last_hour_in_five_minute_buckets(store):
+    now = START + 3600
+    # (rev_id, edit time, risk, undone)
+    edits = [
+        (1, now - 3601, 0.9, True),
+        (2, now - 3600, 0.9, False),
+        (3, now - 3301, 0.1, True),
+        (4, now - 3300, 0.9, True),
+        (5, now - 301, 0.9, False),
+        (6, now - 300, 0.1, False),
+        (7, now, 0.9, True),
+        (8, now + 1, 0.9, True),
+    ]
+    for rev_id, edit_at, risk, was_undone in edits:
+        store.insert_prediction(prediction(rev_id, risk=risk, edit_at=edit_at))
+        if was_undone:
+            store.insert_outcome(undone(rev_id))
+
+    activity = live_scoreboard(store, now=now + 0.9)["activity"]
+
+    assert [bucket["start"] for bucket in activity] == list(range(now - 3600, now, 300))
+    assert [(bucket["total"], bucket["flagged"], bucket["undone"]) for bucket in activity] == [
+        (2, 1, 1),
+        (1, 1, 1),
+        *[(0, 0, 0)] * 8,
+        (1, 1, 0),
+        (2, 1, 1),
+    ]
+
+
+def test_activity_does_not_count_stood_edits_as_undone(store):
+    store.insert_prediction(prediction(1, edit_at=START))
+    store.insert_outcome(stood(1))
+
+    last = live_scoreboard(store, now=START)["activity"][-1]
+
+    assert last == {"start": START - 300, "total": 1, "flagged": 1, "undone": 0}
+
+
 def test_scoreboard_scores_settled_edits_against_wikipedias_ai(client, store):
     # (rev_id, our risk, outcome, Wikipedia's AI risk)
     edits = [
@@ -457,6 +611,38 @@ def test_scoreboard_backtest_comes_from_the_facts_files(page_client):
     assert len(backtest["weeks"]) == 4
     assert backtest["label_agreement"] == 0.994
     assert backtest["label_edits_checked"] == 1986
+
+
+def test_backtest_calibration_is_read_from_the_facts_file():
+    bands = backtest_scoreboard(FACTS_DIR)["calibration"]
+
+    assert [(band["predicted"], band["actual"], band["edits"]) for band in bands] == [
+        (0.04, 0.05, 251228),
+        (0.14, 0.15, 119331),
+        (0.25, 0.26, 60100),
+        (0.35, 0.35, 34949),
+        (0.45, 0.45, 23547),
+        (0.55, 0.55, 17019),
+        (0.65, 0.65, 12964),
+        (0.75, 0.76, 10735),
+        (0.85, 0.87, 9450),
+        (0.94, 0.96, 7367),
+    ]
+
+
+def test_backtest_calibration_is_sorted_and_skips_unreadable_facts(tmp_path):
+    facts = [
+        {"what": "Predicted 60.5% risk (1,200 edits): were junk", "value": "61%"},
+        {"what": "Predicted 5% risk (30 edits): were junk", "value": "4%"},
+        {"what": "Predicted 90% risk (10 edits): were junk", "value": "unknown"},
+        {"what": "PR-AUC, us", "value": "0.5"},
+    ]
+    (tmp_path / "m1-backtest.json").write_text(json.dumps({"facts": facts}))
+
+    assert backtest_scoreboard(tmp_path)["calibration"] == [
+        {"predicted": 0.05, "actual": 0.04, "edits": 30},
+        {"predicted": 0.605, "actual": 0.61, "edits": 1200},
+    ]
 
 
 def test_backtest_without_facts_files_is_empty(tmp_path):

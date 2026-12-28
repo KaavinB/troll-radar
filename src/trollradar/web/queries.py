@@ -9,6 +9,7 @@ tables are joined in Python with the same filters and order.
 
 import json
 import math
+import re
 import statistics
 import time
 from pathlib import Path
@@ -22,7 +23,11 @@ from trollradar.live.store import SETTLE_HORIZON, InMemoryPredictionStore, Predi
 from trollradar.metrics import cutoff_for_recall, pr_auc, precision_and_recall
 from trollradar.training.rival import MODEL as RIVAL_MODEL
 
-Sort = Literal["views_at_risk", "risk", "recent"]
+Sort = Literal["views_at_risk", "risk", "recent", "disagreement"]
+View = Literal["flagged", "undone", "disagreements", "all"]
+
+ACTIVITY_BUCKETS = 12
+ACTIVITY_BUCKET_SECONDS = 300
 
 WIKI = "https://en.wikipedia.org"
 
@@ -110,6 +115,7 @@ _ORDER_SQL: dict[str, str] = {
     ),
     "risk": "p.risk DESC, p.edit_at DESC, p.rev_id DESC",
     "recent": "p.edit_at DESC, p.rev_id DESC",
+    "disagreement": "ABS(p.risk - r.risk) DESC NULLS LAST, p.edit_at DESC, p.rev_id DESC",
 }
 
 _ORDER_KEY = {
@@ -122,6 +128,26 @@ _ORDER_KEY = {
     ),
     "risk": lambda row: (-row["risk"], -row["edit_at"], -row["rev_id"]),
     "recent": lambda row: (-row["edit_at"], -row["rev_id"]),
+    "disagreement": lambda row: (
+        row["rival_risk"] is None,
+        0.0 if row["rival_risk"] is None else -abs(row["risk"] - row["rival_risk"]),
+        -row["edit_at"],
+        -row["rev_id"],
+    ),
+}
+
+_VIEW_SQL: dict[str, str] = {
+    "flagged": "p.flagged",
+    "undone": "(o.settled_at IS NOT NULL AND o.junk)",
+    "disagreements": "r.risk IS NOT NULL",
+    "all": "TRUE",
+}
+
+_VIEW_FILTER = {
+    "flagged": lambda row: row["flagged"],
+    "undone": lambda row: row["settled_at"] is not None and row["junk"],
+    "disagreements": lambda row: row["rival_risk"] is not None,
+    "all": lambda row: True,
 }
 
 
@@ -207,13 +233,19 @@ def queue_items(
     *,
     sort: Sort = "views_at_risk",
     flagged_only: bool = True,
+    view: View | None = None,
     query: str = "",
     limit: int = 50,
 ) -> list[dict]:
-    """Scored edits for the queue. A query of digits matches a revision id; any other text
-    matches part of the article title, ignoring case and treating `_` as a space."""
+    """Scored edits for the queue. `flagged_only` picks the rows unless a `view` is given. A
+    query of digits matches a revision id; any other text matches part of the article title,
+    ignoring case and treating `_` as a space."""
     if sort not in _ORDER_SQL:
         raise ValueError(f"unknown sort {sort!r}")
+    if view is None:
+        view = "flagged" if flagged_only else "all"
+    if view not in _VIEW_SQL:
+        raise ValueError(f"unknown view {view!r}")
     query = query.strip()
     rev_id = int(query) if query.isdigit() else None
     title = _normalize_title(query) if query and rev_id is None else None
@@ -223,14 +255,14 @@ def queue_items(
         rows = [
             row
             for row in _memory_rows(store)
-            if (row["flagged"] or not flagged_only)
+            if _VIEW_FILTER[view](row)
             and (rev_id is None or row["rev_id"] == rev_id)
             and (title is None or title in _normalize_title(row["page_title"]))
         ]
         rows.sort(key=_ORDER_KEY[sort])
         rows = rows[:limit]
     else:
-        conditions = ["(p.flagged OR NOT %(flagged_only)s)"]
+        conditions = [_VIEW_SQL[view]]
         if rev_id is not None:
             conditions.append("p.rev_id = %(rev_id)s")
         if title is not None:
@@ -241,7 +273,6 @@ def queue_items(
         )
         params = {
             "rival_model": RIVAL_MODEL,
-            "flagged_only": flagged_only,
             "rev_id": rev_id,
             "title": title,
             "limit": limit,
@@ -303,6 +334,40 @@ def _settled_rows(store: PredictionStore, edited_before: float) -> list[dict]:
     )
 
 
+def _recent_activity(store: PredictionStore, now: float) -> list[dict]:
+    """Edits saved in the hour ending at `now`, in five-minute buckets from oldest to newest.
+    A bucket holds edits from its start up to the next start; the last one includes `now`."""
+    end = int(now)
+    first = end - ACTIVITY_BUCKETS * ACTIVITY_BUCKET_SECONDS
+    last = ACTIVITY_BUCKETS - 1
+    buckets = [
+        {"start": first + index * ACTIVITY_BUCKET_SECONDS, "total": 0, "flagged": 0, "undone": 0}
+        for index in range(ACTIVITY_BUCKETS)
+    ]
+    if isinstance(store, InMemoryPredictionStore):
+        for rev_id, prediction in store._predictions.items():
+            if not first <= prediction["edit_at"] <= end:
+                continue
+            index = min((prediction["edit_at"] - first) // ACTIVITY_BUCKET_SECONDS, last)
+            outcome = store._outcomes.get(rev_id) or {}
+            buckets[index]["total"] += 1
+            buckets[index]["flagged"] += bool(prediction["flagged"])
+            buckets[index]["undone"] += bool(outcome.get("junk"))
+        return buckets
+    rows = _sql(
+        store,
+        "SELECT LEAST((p.edit_at - %(first)s) / %(width)s, %(last)s) AS bucket, "
+        "count(*) AS total, count(*) FILTER (WHERE p.flagged) AS flagged, "
+        "count(*) FILTER (WHERE o.junk) AS undone "
+        "FROM predictions p LEFT JOIN outcomes o ON o.rev_id = p.rev_id "
+        "WHERE p.edit_at BETWEEN %(first)s AND %(end)s GROUP BY 1",
+        {"first": first, "end": end, "width": ACTIVITY_BUCKET_SECONDS, "last": last},
+    )
+    for row in rows:
+        buckets[row["bucket"]] |= {name: row[name] for name in ("total", "flagged", "undone")}
+    return buckets
+
+
 def _has_both_classes(junk: np.ndarray) -> bool:
     return bool(junk.any() and not junk.all())
 
@@ -317,10 +382,11 @@ def live_scoreboard(
     store: PredictionStore, flag_cutoff: float = 0.381, *, now: float | None = None
 ) -> dict:
     """Counts and accuracy of the live run. Only edits whose 48-hour check has passed enter the
-    graded set, and accuracy needs both undone and stood edits; until then it is None."""
+    graded set, and accuracy needs both undone and stood edits; until then it is None.
+    `undone_total` and `activity` also count recent undos, so they never feed an accuracy number."""
+    now = time.time() if now is None else float(now)
     summary = store.live_summary()
-    cutoff = (time.time() if now is None else float(now)) - SETTLE_HORIZON
-    settled = _settled_rows(store, edited_before=cutoff)
+    settled = _settled_rows(store, edited_before=now - SETTLE_HORIZON)
     junk = np.array([bool(row["junk"]) for row in settled], dtype=bool)
     risk = np.array([float(row["risk"]) for row in settled], dtype=float)
     flagged = risk >= flag_cutoff
@@ -332,6 +398,8 @@ def live_scoreboard(
         "settled": len(settled),
         "junk": int(junk.sum()),
         "cluebot_junk": sum(bool(row["junk"] and row["undone_by_cluebot"]) for row in settled),
+        "undone_total": int(summary["junk"]),
+        "activity": _recent_activity(store, now),
         "rival_scored": int(summary["rival_scored"]),
         "median_latency_ms": _finite(summary["median_latency_ms"]),
         "last_prediction_at": last_prediction_at(store),
@@ -428,6 +496,27 @@ def _pair(text: object, parse=_number) -> dict | None:
     return None if split is None else {"ours": split[0], "rival": split[1]}
 
 
+_CALIBRATION_FACT = re.compile(r"Predicted (\d+(?:\.\d+)?%) risk \(([\d,]+) edits\): were junk")
+
+
+def _calibration(facts: dict[str, object]) -> list[dict]:
+    """How often edits given each predicted risk were really undone, from the lowest risk up."""
+    bands = []
+    for what, value in facts.items():
+        found = _CALIBRATION_FACT.fullmatch(what)
+        actual = _number(value)
+        if found is None or actual is None:
+            continue
+        bands.append(
+            {
+                "predicted": round(_number(found[1]), 6),
+                "actual": round(actual, 6),
+                "edits": _count(found[2]),
+            }
+        )
+    return sorted(bands, key=lambda band: band["predicted"])
+
+
 def backtest_scoreboard(facts_dir: Path = FACTS_DIR) -> dict:
     """The October 2026 backtest and the live label check, read from the facts files. Missing
     files leave their part out; a missing fact reads as None."""
@@ -450,6 +539,7 @@ def backtest_scoreboard(facts_dir: Path = FACTS_DIR) -> dict:
                 _pair(facts.get(f"Week {week} PR-AUC, us vs Wikipedia's AI"))
                 for week in range(1, 5)
             ],
+            "calibration": _calibration(facts),
             "precision_at_50_recall": _pair(
                 facts.get("Flags that were right when catching 50% of junk, us vs Wikipedia's AI")
             ),
