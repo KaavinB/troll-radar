@@ -1,0 +1,74 @@
+{
+  "command": "uv run python -m trollradar.live.verify_labels",
+  "measured_at": "2026-12-28 18:47 UTC",
+  "facts": [
+    {
+      "what": "Random new-user edits sampled",
+      "value": 2000
+    },
+    {
+      "what": "Of those, deleted or no longer public",
+      "value": 14
+    },
+    {
+      "what": "Random edits checked against the live API",
+      "value": 1986
+    },
+    {
+      "what": "History 48h junk share in the checked sample",
+      "value": 0.211
+    },
+    {
+      "what": "Raw mw-reverted tag vs history junk: precision",
+      "value": 0.843
+    },
+    {
+      "what": "Raw mw-reverted tag vs history junk: recall",
+      "value": 0.971
+    },
+    {
+      "what": "Raw mw-reverted tag vs history junk: agreement",
+      "value": 0.956
+    },
+    {
+      "what": "Tag + undone by someone else within 48h vs junk: precision",
+      "value": 1.0
+    },
+    {
+      "what": "Tag + undone by someone else within 48h vs junk: recall",
+      "value": 0.971
+    },
+    {
+      "what": "Tag + undone by someone else within 48h vs junk: agreement",
+      "value": 0.994
+    },
+    {
+      "what": "Self-reverted (48h) edits checked",
+      "value": 200
+    },
+    {
+      "what": "Share of self-reverted edits carrying mw-reverted",
+      "value": 0.94
+    },
+    {
+      "what": "Share of self-reverted edits still flagged after undoer check",
+      "value": 0.005
+    },
+    {
+      "what": "Live tag flag is_restore agrees with history",
+      "value": 0.998
+    },
+    {
+      "what": "Live tag flag mobile agrees with history",
+      "value": 1.0
+    },
+    {
+      "what": "Live tag flag visual_editor agrees with history",
+      "value": 1.0
+    },
+    {
+      "what": "Live tag flag filter_tag agrees with history",
+      "value": 1.0
+    }
+  ]
+}

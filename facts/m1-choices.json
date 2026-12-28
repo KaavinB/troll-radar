@@ -1,0 +1,62 @@
+{
+  "command": "uv run python -m trollradar.training.tune",
+  "measured_at": "2026-12-28 18:13 UTC",
+  "facts": [
+    {
+      "what": "Training edits",
+      "value": "6,328,823"
+    },
+    {
+      "what": "September edits scored",
+      "value": "555,747"
+    },
+    {
+      "what": "Share of September edits that were junk",
+      "value": "0.194"
+    },
+    {
+      "what": "September PR-AUC, everything",
+      "value": "0.6187"
+    },
+    {
+      "what": "September PR-AUC, without the edit tags",
+      "value": "0.6032"
+    },
+    {
+      "what": "September PR-AUC, without page age and page edit count",
+      "value": "0.6147"
+    },
+    {
+      "what": "September PR-AUC, without tags, page age and page edit count",
+      "value": "0.6002"
+    },
+    {
+      "what": "September PR-AUC, only the edit itself",
+      "value": "0.4951"
+    },
+    {
+      "what": "September PR-AUC, without page memory",
+      "value": "0.5722"
+    },
+    {
+      "what": "September PR-AUC, without user memory",
+      "value": "0.5907"
+    },
+    {
+      "what": "September PR-AUC, deeper trees (8)",
+      "value": "0.6223"
+    },
+    {
+      "what": "September PR-AUC, more trees (1000, half the step)",
+      "value": "0.6200"
+    },
+    {
+      "what": "September PR-AUC, trained on the last 1 month only",
+      "value": "0.6102"
+    },
+    {
+      "what": "September PR-AUC, trained on the last 3 months only",
+      "value": "0.6119"
+    }
+  ]
+}

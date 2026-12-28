@@ -1,0 +1,170 @@
+{
+  "command": "uv run python -m trollradar.training.backtest",
+  "measured_at": "2026-12-28 18:19 UTC",
+  "facts": [
+    {
+      "what": "September PR-AUC of the frozen model",
+      "value": "0.618"
+    },
+    {
+      "what": "Random October edits scored by both",
+      "value": "11,934"
+    },
+    {
+      "what": "Share of them that were junk",
+      "value": "0.201"
+    },
+    {
+      "what": "PR-AUC, us",
+      "value": "0.619"
+    },
+    {
+      "what": "PR-AUC, Wikipedia's AI",
+      "value": "0.519"
+    },
+    {
+      "what": "Our lead in PR-AUC",
+      "value": "+0.099"
+    },
+    {
+      "what": "95% interval of our lead",
+      "value": "+0.078 to +0.121"
+    },
+    {
+      "what": "Week 1 PR-AUC, us vs Wikipedia's AI",
+      "value": "0.601 vs 0.510"
+    },
+    {
+      "what": "Week 2 PR-AUC, us vs Wikipedia's AI",
+      "value": "0.643 vs 0.537"
+    },
+    {
+      "what": "Week 3 PR-AUC, us vs Wikipedia's AI",
+      "value": "0.608 vs 0.505"
+    },
+    {
+      "what": "Week 4 PR-AUC, us vs Wikipedia's AI",
+      "value": "0.626 vs 0.526"
+    },
+    {
+      "what": "Flags that were right when catching 25% of junk, us vs Wikipedia's AI",
+      "value": "79.7% vs 71.2%"
+    },
+    {
+      "what": "False alarms when catching 25% of junk, us vs Wikipedia's AI",
+      "value": "153 vs 243"
+    },
+    {
+      "what": "Flags that were right when catching 50% of junk, us vs Wikipedia's AI",
+      "value": "61.5% vs 46.5%"
+    },
+    {
+      "what": "False alarms when catching 50% of junk, us vs Wikipedia's AI",
+      "value": "752 vs 1,378"
+    },
+    {
+      "what": "Flags that were right when catching 75% of junk, us vs Wikipedia's AI",
+      "value": "44.2% vs 31.4%"
+    },
+    {
+      "what": "False alarms when catching 75% of junk, us vs Wikipedia's AI",
+      "value": "2,274 vs 3,932"
+    },
+    {
+      "what": "Sampled edits left out because they are no longer public",
+      "value": 65
+    },
+    {
+      "what": "New-user edits in the test month",
+      "value": "546,690"
+    },
+    {
+      "what": "PR-AUC on all of them, us",
+      "value": "0.625"
+    },
+    {
+      "what": "Flagging cut-off, set on September to catch half the junk",
+      "value": "0.381"
+    },
+    {
+      "what": "At that cut-off: flags that were right",
+      "value": "62.3%"
+    },
+    {
+      "what": "At that cut-off: junk caught",
+      "value": "49.8%"
+    },
+    {
+      "what": "Flagged junk: typical minutes it stayed up",
+      "value": "3.5"
+    },
+    {
+      "what": "Flagged junk that stayed up more than 10 minutes",
+      "value": "40.9%"
+    },
+    {
+      "what": "Flagged junk that stayed up more than 1 hour",
+      "value": "25.7%"
+    },
+    {
+      "what": "Predicted 4% risk (251,228 edits): were junk",
+      "value": "5%"
+    },
+    {
+      "what": "Predicted 14% risk (119,331 edits): were junk",
+      "value": "15%"
+    },
+    {
+      "what": "Predicted 25% risk (60,100 edits): were junk",
+      "value": "26%"
+    },
+    {
+      "what": "Predicted 35% risk (34,949 edits): were junk",
+      "value": "35%"
+    },
+    {
+      "what": "Predicted 45% risk (23,547 edits): were junk",
+      "value": "45%"
+    },
+    {
+      "what": "Predicted 55% risk (17,019 edits): were junk",
+      "value": "55%"
+    },
+    {
+      "what": "Predicted 65% risk (12,964 edits): were junk",
+      "value": "65%"
+    },
+    {
+      "what": "Predicted 75% risk (10,735 edits): were junk",
+      "value": "76%"
+    },
+    {
+      "what": "Predicted 85% risk (9,450 edits): were junk",
+      "value": "87%"
+    },
+    {
+      "what": "Predicted 94% risk (7,367 edits): were junk",
+      "value": "96%"
+    },
+    {
+      "what": "New-user edits undone by ClueBot NG in the test month",
+      "value": "5,641"
+    },
+    {
+      "what": "ClueBot NG flags that were right",
+      "value": "96.7%"
+    },
+    {
+      "what": "Our flags that were right, at the same number of flags",
+      "value": "93.5%"
+    },
+    {
+      "what": "Share of all junk ClueBot NG undid",
+      "value": "5.2%"
+    },
+    {
+      "what": "Junk later put back by an experienced editor",
+      "value": "3.5%"
+    }
+  ]
+}

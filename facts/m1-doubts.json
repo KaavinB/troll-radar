@@ -1,0 +1,30 @@
+{
+  "command": "uv run python -m trollradar.training.doubts",
+  "measured_at": "2026-12-28 18:20 UTC",
+  "facts": [
+    {
+      "what": "PR-AUC us vs Wikipedia's AI, junk means undone by anyone, at any time (11,934 edits)",
+      "value": "0.630 vs 0.535, lead +0.076 to +0.111"
+    },
+    {
+      "what": "PR-AUC us vs Wikipedia's AI, logged-out editors only (7,360 edits)",
+      "value": "0.634 vs 0.560, lead +0.052 to +0.101"
+    },
+    {
+      "what": "PR-AUC us vs Wikipedia's AI, new registered accounts only (4,574 edits)",
+      "value": "0.565 vs 0.378, lead +0.152 to +0.229"
+    },
+    {
+      "what": "PR-AUC us vs Wikipedia's AI, edits with no warning tag and that undo nothing (10,793 edits)",
+      "value": "0.561 vs 0.480, lead +0.057 to +0.105"
+    },
+    {
+      "what": "PR-AUC us vs Wikipedia's AI, editors we had not seen before (3,229 edits)",
+      "value": "0.620 vs 0.657, lead -0.070 to -0.003"
+    },
+    {
+      "what": "PR-AUC us vs Wikipedia's AI, editors we had seen before (8,705 edits)",
+      "value": "0.608 vs 0.409, lead +0.173 to +0.223"
+    }
+  ]
+}
