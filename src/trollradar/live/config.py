@@ -33,6 +33,7 @@ class LiveConfig:
     enable_pageviews: bool = True
     enable_rival: bool = True
     rival_rate_per_sec: float = 2.0
+    metrics_port: int | None = None
 
     @classmethod
     def from_env(cls) -> "LiveConfig":
@@ -52,6 +53,7 @@ class LiveConfig:
             "enable_pageviews": _flag,
             "enable_rival": _flag,
             "rival_rate_per_sec": float,
+            "metrics_port": int,
         }
         values = {}
         for name, parse in parsers.items():

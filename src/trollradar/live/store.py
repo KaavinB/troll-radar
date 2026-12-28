@@ -90,6 +90,10 @@ class StateStore(Protocol):
 
     def get_recent_page_revisions(self, page_id: int, limit: int = 30) -> list[dict]: ...
 
+    def save_pending_revert(self, rev_id: int, payload_json: str) -> None: ...
+
+    def pop_pending_revert(self, rev_id: int) -> str | None: ...
+
     def close(self) -> None: ...
 
 
@@ -102,6 +106,7 @@ class InMemoryStateStore(_Closing):
         self._rev_sizes: dict[int, int] = {}
         self._pageviews: dict[str, float | None] = {}
         self._page_revisions: dict[int, dict[int, dict]] = {}
+        self._pending_reverts: dict[int, str] = {}
 
     def is_edit_applied(self, rev_id: int) -> bool:
         return rev_id in self._applied_edits
@@ -162,6 +167,12 @@ class InMemoryStateStore(_Closing):
         revisions = self._page_revisions.get(page_id, {})
         newest = sorted(revisions, reverse=True)[: max(limit, 0)]
         return [dict(revisions[rev_id]) for rev_id in newest]
+
+    def save_pending_revert(self, rev_id: int, payload_json: str) -> None:
+        self._pending_reverts[rev_id] = payload_json
+
+    def pop_pending_revert(self, rev_id: int) -> str | None:
+        return self._pending_reverts.pop(rev_id, None)
 
 
 # KEYS[1] is the marker that makes the event count once; KEYS[2..] are memory hashes, one per
@@ -322,6 +333,12 @@ class RedisStateStore(_Closing):
             return []
         stored = self._redis.zrange(self._key("page_revisions", page_id), 0, limit - 1, desc=True)
         return [json.loads(rev) for rev in stored]
+
+    def save_pending_revert(self, rev_id: int, payload_json: str) -> None:
+        self._redis.set(self._key("pending_revert", rev_id), payload_json, ex=int(HOUR))
+
+    def pop_pending_revert(self, rev_id: int) -> str | None:
+        return self._redis.getdel(self._key("pending_revert", rev_id))
 
     def close(self) -> None:
         self._redis.close()

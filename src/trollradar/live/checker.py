@@ -12,7 +12,7 @@ import logging
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import httpx
 from confluent_kafka import KafkaError, KafkaException, Message, Producer
@@ -30,6 +30,16 @@ from trollradar.live.store import (
     RedisStateStore,
     StateStore,
 )
+from trollradar.live.telemetry import (
+    CLUEBOT_JUNK_RECORDED,
+    EXPIRED_SETTLED,
+    JUNK_RECORDED,
+    REVERTS_SEEN,
+    RIVAL_ERRORS,
+    RIVAL_SCORED,
+    start_metrics_server,
+    update_rolling_metrics,
+)
 from trollradar.training.download import user_key
 from trollradar.training.rival import MODEL, URL, Pace
 
@@ -46,6 +56,7 @@ SETTLE_GRACE = 600
 FLUSH_SECONDS = 30.0
 GONE = 422
 TOO_MANY = 429
+METRICS_PORT = 9103
 
 log = logging.getLogger(__name__)
 
@@ -212,21 +223,22 @@ class AnswerChecker:
         self._resolver = undo_resolver
         self._on_undone = on_undone
         self._rival = rival_scorer
-        self._pending_reverts: dict[int, RevertEvent] = {}
         self.junk_recorded = 0
 
     def handle_edit(self, event: EditEvent) -> RivalRecord | None:
         """Remember the revision, retry any revert that arrived early, and ask the rival model."""
         remember_revision(event, self._state, self._predictions)
-        if pending := self._pending_reverts.pop(event.rev_id, None):
-            self.handle_revert(pending)
+        if raw_pending := self._state.pop_pending_revert(event.rev_id):
+            self.handle_revert(RevertEvent.from_json(raw_pending))
         if self._rival is None or not event.is_scored():
             return None
         try:
             rival = self._rival(event.rev_id)
         except Exception:
             log.exception("rival model failed on revision %s; carrying on without it", event.rev_id)
+            RIVAL_ERRORS.inc()
             return None
+        (RIVAL_ERRORS if rival.risk is None else RIVAL_SCORED).inc()
         self._predictions.insert_rival_prediction(rival)
         return rival
 
@@ -243,12 +255,9 @@ class AnswerChecker:
         is_tracked_undo = self._predictions.has_outcome_for_undo(event.rev_id)
         if original is None and not is_tracked_undo:
             # Cross-topic ordering (live fast reverts or buffered replay) can deliver a revert
-            # before its edit arrives on wiki.edits. Hold it in a bounded buffer so handle_edit
-            # can finish it without making unneeded API calls for pre-startup edits.
-            self._pending_reverts[event.rev_id] = event
-            if len(self._pending_reverts) > 10_000:
-                oldest = next(iter(self._pending_reverts))
-                del self._pending_reverts[oldest]
+            # before its edit arrives on wiki.edits. Persist it in StateStore (Redis) so a
+            # SIGKILL of the checker cannot lose a revert whose Kafka offset was committed.
+            self._state.save_pending_revert(event.rev_id, event.to_json())
             return None
 
         resolved = self._resolve(event)
@@ -277,6 +286,9 @@ class AnswerChecker:
         inserted = self._predictions.insert_outcome(outcome)
         if inserted:
             self.junk_recorded += 1
+            JUNK_RECORDED.inc()
+            if outcome.undone_by_cluebot:
+                CLUEBOT_JUNK_RECORDED.inc()
         if not inserted and not (self._predictions.get_outcome(event.rev_id) or {}).get("junk"):
             return None
         if self._on_undone is not None:
@@ -294,8 +306,10 @@ class AnswerChecker:
     def settle_expired(self, now: float | None = None) -> dict:
         """Label predictions that stood for 48 hours as not junk, and forget old revisions."""
         now = time.time() if now is None else float(now)
+        settled = self._predictions.settle_expired_predictions(now)
+        EXPIRED_SETTLED.inc(settled)
         return {
-            "settled": self._predictions.settle_expired_predictions(now),
+            "settled": settled,
             "pruned": self._predictions.prune_seen_revisions(int(now) - SEEN_KEPT),
         }
 
@@ -370,6 +384,7 @@ def run_checker(
     use_api_fallback: bool = True,
 ) -> dict:
     use_rival = config.enable_rival if use_rival is None else use_rival
+    start_metrics_server(config.metrics_port)
     names = ("edits_indexed", "reverts_seen", "junk_recorded", "undone_emitted", "rival_scored")
     stats = dict.fromkeys((*names, "expired_settled"), 0)
     # Settling follows the newest event time rather than the wall clock, so a replay works too.
@@ -433,12 +448,15 @@ def run_checker(
                 return
             clock = max(clock, event.detected_at)
             stats["reverts_seen"] += 1
+            REVERTS_SEEN.inc()
             checker.handle_revert(event)
             flush_undone()
 
         def settle() -> None:
             if clock:
-                stats["expired_settled"] += checker.settle_expired(clock - SETTLE_GRACE)["settled"]
+                settled_at = clock - SETTLE_GRACE
+                stats["expired_settled"] += checker.settle_expired(settled_at)["settled"]
+                update_rolling_metrics(predictions, edited_before=settled_at - SETTLE_HORIZON)
 
         elapsed = consume(
             config,
@@ -461,10 +479,17 @@ def main() -> None:
     parser.add_argument("--max-messages", type=int)
     parser.add_argument("--no-rival", action="store_true")
     parser.add_argument("--no-api-fallback", action="store_true")
+    config = LiveConfig.from_env()
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        default=METRICS_PORT if config.metrics_port is None else config.metrics_port,
+        help="serve Prometheus metrics here; 0 turns them off",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     stats = run_checker(
-        LiveConfig.from_env(),
+        replace(config, metrics_port=args.metrics_port),
         group_id=args.group_id,
         max_seconds=args.max_seconds,
         max_messages=args.max_messages,

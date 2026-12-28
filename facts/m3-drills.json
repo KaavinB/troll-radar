@@ -1,0 +1,98 @@
+{
+  "command": "uv run python -m trollradar.live.drills",
+  "measured_at": "2026-12-28 19:20 UTC",
+  "facts": [
+    {
+      "what": "Crash drill: edits replayed",
+      "value": 4000
+    },
+    {
+      "what": "Crash drill: predictions in the clean run",
+      "value": 602
+    },
+    {
+      "what": "Crash drill: outcomes in the clean run",
+      "value": 95
+    },
+    {
+      "what": "Crash drill: edits indexed when the checker got SIGKILL",
+      "value": 1005
+    },
+    {
+      "what": "Crash drill: seconds from checker SIGKILL to caught up",
+      "value": 12.41
+    },
+    {
+      "what": "Crash drill: predictions stored when the scorer got SIGKILL",
+      "value": 150
+    },
+    {
+      "what": "Crash drill: seconds from scorer SIGKILL to caught up",
+      "value": 14.99
+    },
+    {
+      "what": "Crash drill: predictions lost",
+      "value": 0
+    },
+    {
+      "what": "Crash drill: predictions stored twice",
+      "value": 0
+    },
+    {
+      "what": "Crash drill: outcomes that differ from the clean run",
+      "value": 0
+    },
+    {
+      "what": "Replay drill: day replayed (UTC)",
+      "value": "2026-10-01"
+    },
+    {
+      "what": "Replay drill: edits",
+      "value": 111760
+    },
+    {
+      "what": "Replay drill: reverts",
+      "value": 7161
+    },
+    {
+      "what": "Replay drill: predictions stored",
+      "value": 20270
+    },
+    {
+      "what": "Replay drill: junk outcomes stored",
+      "value": 4432
+    },
+    {
+      "what": "Replay drill: producer seconds",
+      "value": 1.223
+    },
+    {
+      "what": "Replay drill: checker seconds",
+      "value": 91.122
+    },
+    {
+      "what": "Replay drill: scorer seconds",
+      "value": 222.747
+    },
+    {
+      "what": "Replay drill: producer events per second",
+      "value": 97237.1
+    },
+    {
+      "what": "Replay drill: checker events per second",
+      "value": 1305.1
+    },
+    {
+      "what": "Replay drill: scorer edits per second",
+      "value": 501.7
+    },
+    {
+      "what": "Replay drill: end-to-end seconds (stages in turn)",
+      "value": 315.093
+    },
+    {
+      "what": "Replay drill: times faster than real time",
+      "value": 274.2
+    }
+  ]
+}

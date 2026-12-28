@@ -346,6 +346,30 @@ def test_answer_checker_completes_a_revert_that_arrived_before_its_edit_even_hou
     assert [u.rev_id for u in pipeline.undone] == [2]
 
 
+def test_answer_checker_pending_revert_survives_process_restart(model):
+    state, predictions = InMemoryStateStore(), InMemoryPredictionStore()
+    first_checker = AnswerChecker(predictions, state)
+    first_checker.handle_revert(
+        revert_of(
+            2,
+            0,
+            2,
+            undone_by_rev_id=3,
+            undone_by_user_key=REVIEWER,
+            undone_by_cluebot=False,
+            reverted_after=2 * HOUR,
+        )
+    )
+    undone = []
+    restarted_checker = AnswerChecker(predictions, state, on_undone=undone.append)
+
+    restarted_checker.handle_edit(edit_event(2, 0, user=1, rev_sha1="new"))
+
+    assert predictions.get_outcome(2)["junk"] is True
+    assert restarted_checker.junk_recorded == 1
+    assert [u.rev_id for u in undone] == [2]
+
+
 def test_answer_checker_skips_api_lookup_for_unrelated_old_reverts(model):
     asked = []
     pipeline = Pipeline(model, undo_resolver=lambda *args: asked.append(args))

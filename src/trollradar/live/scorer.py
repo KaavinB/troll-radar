@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import ExitStack
+from dataclasses import replace
 
 import httpx
 import xgboost as xgb
@@ -27,10 +28,22 @@ from trollradar.live.pageviews import PageviewsClient
 from trollradar.live.records import PredictionRecord
 from trollradar.live.schema import EditEvent, UndoneEvent
 from trollradar.live.store import PostgresStore, PredictionStore, RedisStateStore, StateStore
+from trollradar.live.telemetry import (
+    EDIT_TO_SCORE_LAG,
+    EDITS_SEEN,
+    LAST_PREDICTION_TIMESTAMP,
+    PREDICTED_RISK,
+    PREDICTIONS_FLAGGED,
+    PREDICTIONS_WRITTEN,
+    SCORING_DURATION,
+    UNDOS_APPLIED,
+    start_metrics_server,
+)
 from trollradar.memory import PAGE_FEATURES, USER_FEATURES
 
 API = "https://en.wikipedia.org/w/api.php"
 MODEL_VERSION = "m1-xgb-d8"
+METRICS_PORT = 9102
 
 log = logging.getLogger(__name__)
 
@@ -139,7 +152,9 @@ class EditScorer:
         record = None
         if event.is_scored():
             record = self._predict(event, now)
-            if not self._predictions.insert_prediction(record):
+            if self._predictions.insert_prediction(record):
+                _observe(record)
+            else:
                 record = None
         self._state.record_edit_memory(
             event.rev_id, event.page_id, event.user_key, event.at, event.is_new_user()
@@ -156,9 +171,12 @@ class EditScorer:
         page = self._state.get_page_memory(event.page_id)
         user = self._state.get_user_memory(event.user_key)
         at = max(float(event.at), page.counts.at, user.counts.at)
-        return self._state.record_undone_memory(
+        applied = self._state.record_undone_memory(
             event.rev_id, event.page_id, event.user_key, at, event.seconds_up
         )
+        if applied:
+            UNDOS_APPLIED.inc()
+        return applied
 
     def _with_diff(self, event: EditEvent) -> EditEvent:
         if event.diff is not None or event.parent_rev_id is None or event.size is None:
@@ -175,6 +193,7 @@ class EditScorer:
     def _predict(self, event: EditEvent, now: float | None) -> PredictionRecord:
         page = self._state.get_page_memory(event.page_id)
         user = self._state.get_user_memory(event.user_key)
+        started = time.perf_counter()
         row = event.to_feature_dict()
         values = dict(zip(EDIT_FEATURES, edit_features(row), strict=True))
         values |= dict(zip(TAG_FEATURES, tag_features(row), strict=True))
@@ -185,6 +204,7 @@ class EditScorer:
         risk, reason, top_factors = score_and_explain(
             self._model, model_features, flag_cutoff=self._flag_cutoff
         )
+        SCORING_DURATION.observe(time.perf_counter() - started)
         daily_views = self._daily_views(event.page_title)
         predicted_at = time.time() if now is None else float(now)
         return PredictionRecord(
@@ -212,6 +232,15 @@ class EditScorer:
         daily_views = self._pageviews.daily_average(page_title)
         self._state.cache_pageviews(page_title, daily_views)
         return daily_views
+
+
+def _observe(record: PredictionRecord) -> None:
+    PREDICTIONS_WRITTEN.inc()
+    if record.flagged:
+        PREDICTIONS_FLAGGED.inc()
+    PREDICTED_RISK.observe(record.risk)
+    EDIT_TO_SCORE_LAG.observe(record.latency_ms / 1000.0)
+    LAST_PREDICTION_TIMESTAMP.set(record.predicted_at)
 
 
 def _ensure_topics(brokers: str, topics: tuple[str, ...]) -> None:
@@ -252,6 +281,8 @@ def consume(
             "group.id": group_id,
             "enable.auto.commit": False,
             "auto.offset.reset": "earliest",
+            "session.timeout.ms": 10000,
+            "heartbeat.interval.ms": 3000,
         }
     )
     stopping = False
@@ -310,6 +341,7 @@ def run_scorer(
 ) -> dict:
     use_pageviews = config.enable_pageviews if use_pageviews is None else use_pageviews
     model = xgb.Booster(model_file=str(config.model_path))
+    start_metrics_server(config.metrics_port)
     stats = {"edits_seen": 0, "predictions_written": 0, "undos_applied": 0}
     with ExitStack() as stack:
         state = stack.enter_context(RedisStateStore(config.redis_url))
@@ -329,6 +361,7 @@ def run_scorer(
         def handle(event: object) -> None:
             if isinstance(event, EditEvent):
                 stats["edits_seen"] += 1
+                EDITS_SEEN.inc()
                 stats["predictions_written"] += scorer.handle_edit(event) is not None
             elif isinstance(event, UndoneEvent):
                 stats["undos_applied"] += scorer.handle_undone(event)
@@ -351,10 +384,17 @@ def main() -> None:
     parser.add_argument("--max-messages", type=int)
     parser.add_argument("--no-pageviews", action="store_true")
     parser.add_argument("--no-parent-sizes", action="store_true")
+    config = LiveConfig.from_env()
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        default=METRICS_PORT if config.metrics_port is None else config.metrics_port,
+        help="serve Prometheus metrics here; 0 turns them off",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
     stats = run_scorer(
-        LiveConfig.from_env(),
+        replace(config, metrics_port=args.metrics_port),
         group_id=args.group_id,
         max_seconds=args.max_seconds,
         max_messages=args.max_messages,

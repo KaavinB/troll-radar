@@ -114,3 +114,34 @@ Measured: 2026-12-28 18:47 UTC
 | Live tag flag mobile agrees with history | 1.0 |
 | Live tag flag visual_editor agrees with history | 1.0 |
 | Live tag flag filter_tag agrees with history | 1.0 |
+
+## m3-drills
+
+Command: `uv run python -m trollradar.live.drills`  
+Measured: 2026-12-28 19:20 UTC
+
+| What | Value |
+|---|---|
+| Crash drill: edits replayed | 4000 |
+| Crash drill: predictions in the clean run | 602 |
+| Crash drill: outcomes in the clean run | 95 |
+| Crash drill: edits indexed when the checker got SIGKILL | 1005 |
+| Crash drill: seconds from checker SIGKILL to caught up | 12.41 |
+| Crash drill: predictions stored when the scorer got SIGKILL | 150 |
+| Crash drill: seconds from scorer SIGKILL to caught up | 14.99 |
+| Crash drill: predictions lost | 0 |
+| Crash drill: predictions stored twice | 0 |
+| Crash drill: outcomes that differ from the clean run | 0 |
+| Replay drill: day replayed (UTC) | 2026-10-01 |
+| Replay drill: edits | 111760 |
+| Replay drill: reverts | 7161 |
+| Replay drill: predictions stored | 20270 |
+| Replay drill: junk outcomes stored | 4432 |
+| Replay drill: producer seconds | 1.223 |
+| Replay drill: checker seconds | 91.122 |
+| Replay drill: scorer seconds | 222.747 |
+| Replay drill: producer events per second | 97237.1 |
+| Replay drill: checker events per second | 1305.1 |
+| Replay drill: scorer edits per second | 501.7 |
+| Replay drill: end-to-end seconds (stages in turn) | 315.093 |
+| Replay drill: times faster than real time | 274.2 |

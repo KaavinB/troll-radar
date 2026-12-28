@@ -32,6 +32,14 @@ from trollradar.live.schema import (
     parse_revision_create,
     parse_tags_change,
 )
+from trollradar.live.telemetry import (
+    EDITS_PUBLISHED,
+    LAST_EDIT_TIMESTAMP,
+    MERGER_PENDING,
+    REVERTS_PUBLISHED,
+    SSE_RECONNECTS,
+    start_metrics_server,
+)
 
 REVISION_CREATE = "mediawiki.revision-create"
 RECENTCHANGE = "mediawiki.recentchange"
@@ -46,6 +54,7 @@ FLUSH_EVERY = 0.5
 RETENTION_MS = 24 * 3600 * 1000
 HOUR = 3600
 TAPE_NAME = "%Y-%m-%dT%H"
+METRICS_PORT = 9101
 
 
 class Sink(Protocol):
@@ -89,6 +98,10 @@ class EventMerger:
         self._deferred_reverts: dict[int, RevertEvent] = {}
         self._early_diffs: OrderedDict[int, tuple[int, float]] = OrderedDict()
         self._early_tags: OrderedDict[int, tuple[frozenset[str], float]] = OrderedDict()
+
+    @property
+    def pending_edits(self) -> int:
+        return len(self._pending)
 
     def on_revision_create(self, payload: dict, now: float) -> None:
         event = parse_revision_create(payload, ingested_at=now)
@@ -359,6 +372,7 @@ class SseStream:
                 return
             print(f"reconnecting in {delay:g}s after {self.last_error}", file=sys.stderr)
             self.reconnects += 1
+            SSE_RECONNECTS.inc()
             self.stop.wait(delay)
             delay = min(delay * 2, self.max_backoff)
 
@@ -380,13 +394,21 @@ def pump(
     started = time.monotonic()
     stats = {"edits_published": 0, "reverts_published": 0}
 
+    def publish_revert(revert: RevertEvent) -> None:
+        sink.publish_revert(revert)
+        stats["reverts_published"] += 1
+        REVERTS_PUBLISHED.inc()
+
     def publish_edits(events: list[EditEvent]) -> None:
         for event in events:
             sink.publish_edit(event)
         stats["edits_published"] += len(events)
+        if events:
+            EDITS_PUBLISHED.inc(len(events))
+            LAST_EDIT_TIMESTAMP.set(events[-1].at)
+        MERGER_PENDING.set(merger.pending_edits)
         for revert in merger.drain_deferred_reverts():
-            sink.publish_revert(revert)
-            stats["reverts_published"] += 1
+            publish_revert(revert)
 
     last_flush = clock()
     events = iter(frames)
@@ -399,8 +421,7 @@ def pump(
             elif stream == RECENTCHANGE:
                 merger.on_recentchange(payload, now)
             elif stream == TAGS_CHANGE and (revert := merger.on_tags_change(payload, now)):
-                sink.publish_revert(revert)
-                stats["reverts_published"] += 1
+                publish_revert(revert)
             if now - last_flush >= FLUSH_EVERY:
                 publish_edits(merger.flush_ready(now))
                 last_flush = now
@@ -422,6 +443,7 @@ def run_ingestor(
     config: LiveConfig, *, max_seconds: float | None = None, max_edits: int | None = None
 ) -> dict:
     """Publish the live streams until a limit, SIGINT or SIGTERM. A second signal exits at once."""
+    start_metrics_server(config.metrics_port)
     started = time.monotonic()
     stop = threading.Event()
     previous: dict[int, object] = {}
@@ -454,8 +476,15 @@ def main() -> None:
     parser.add_argument("--max-seconds", type=float)
     parser.add_argument("--max-edits", type=int)
     parser.add_argument("--tape-dir", type=Path, help="also save published events here")
-    args = parser.parse_args()
     config = LiveConfig.from_env()
+    parser.add_argument(
+        "--metrics-port",
+        type=int,
+        default=METRICS_PORT if config.metrics_port is None else config.metrics_port,
+        help="serve Prometheus metrics here; 0 turns them off",
+    )
+    args = parser.parse_args()
+    config = replace(config, metrics_port=args.metrics_port)
     if args.tape_dir is not None:
         config = replace(config, tape_dir=args.tape_dir)
     stats = run_ingestor(config, max_seconds=args.max_seconds, max_edits=args.max_edits)
