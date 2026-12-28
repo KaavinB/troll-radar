@@ -1,5 +1,7 @@
 # Troll Radar
 
+**Live site:** <https://147.224.170.165.sslip.io>
+
 Troll Radar watches new-user edits on English Wikipedia as they are saved and, within seconds,
 predicts the risk that someone else will undo each one within 48 hours, using page and editor
 history without reading the edit's text. It orders flagged edits by how many readers are likely to
@@ -164,12 +166,12 @@ of the 111,760. The stages ran one after another, so the total is their sum.
 
 ### Live production run (not measured yet)
 
-There is no live accuracy number in this README, because none has been recorded. Two things have been
-verified, without recorded figures: the pipeline in local soak tests against the live English
-Wikipedia streams, and the full 10-container production stack on ARM64.
+The 10-container production stack is running live at <https://147.224.170.165.sslip.io> on Oracle
+Cloud, scoring English Wikipedia edits in real time and collecting 48-hour outcomes. No live
+accuracy number is in this README yet because the 14-day collection window is still in progress.
 
-The next step is a run of 14 or more days on [Oracle Cloud Always Free](docs/deploy-oracle-free.md).
-After that, this command grades every edit whose 48 hours are over and writes `facts/m4-live.json`:
+Once 14 or more days have settled, this command grades every edit whose 48 hours are over and
+writes `facts/m4-live.json` (see [docs/deploy-oracle-free.md](docs/deploy-oracle-free.md)):
 
 ```bash
 uv run python -m trollradar.live.report_live
