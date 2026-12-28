@@ -1,0 +1,232 @@
+# The whole Troll Radar stack on one VM (built for an Oracle Cloud Always Free ARM64 box).
+#
+#   docker compose -f docker-compose.prod.yml up -d --build --wait
+#
+# Only Caddy publishes ports to the world. Prometheus and Grafana listen on the VM's
+# loopback, so reach them through an SSH tunnel. Redpanda, Redis and PostgreSQL publish
+# nothing. Secrets come from .env next to this file (deploy/deploy.sh writes one).
+name: troll-radar-prod
+
+x-app: &app
+  build: .
+  image: troll-radar:latest
+  restart: unless-stopped
+  environment: &app-env
+    TROLLRADAR_CONTACT: ${TROLLRADAR_CONTACT:-}
+    TROLLRADAR_KAFKA_BROKERS: redpanda:9092
+    TROLLRADAR_REDIS_URL: redis://redis:6379/0
+    TROLLRADAR_POSTGRES_DSN: postgresql://${TROLLRADAR_POSTGRES_USER:-trollradar}:${TROLLRADAR_POSTGRES_PASSWORD:?set in .env}@postgres:5432/${TROLLRADAR_POSTGRES_DB:-trollradar}
+    TROLLRADAR_FLAG_CUTOFF: ${TROLLRADAR_FLAG_CUTOFF:-0.381}
+    TROLLRADAR_MERGE_WINDOW_SECONDS: ${TROLLRADAR_MERGE_WINDOW_SECONDS:-2.5}
+    TROLLRADAR_TAPE_RETENTION_HOURS: ${TROLLRADAR_TAPE_RETENTION_HOURS:-24}
+    TROLLRADAR_ENABLE_PAGEVIEWS: ${TROLLRADAR_ENABLE_PAGEVIEWS:-true}
+    TROLLRADAR_ENABLE_RIVAL: ${TROLLRADAR_ENABLE_RIVAL:-true}
+    TROLLRADAR_RIVAL_RATE_PER_SEC: ${TROLLRADAR_RIVAL_RATE_PER_SEC:-2.0}
+
+x-app-healthcheck: &app-healthcheck
+  interval: 15s
+  timeout: 5s
+  retries: 5
+  start_period: 60s
+
+services:
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.3.7
+    restart: unless-stopped
+    mem_limit: 1536m
+    command:
+      - redpanda
+      - start
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+      - --memory
+      - 1G
+      - --reserve-memory
+      - 0M
+      - --overprovisioned
+      - --kafka-addr
+      - internal://0.0.0.0:9092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092
+      - --set
+      - redpanda.auto_create_topics_enabled=true
+      - --set
+      - log_retention_ms=86400000
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    mem_limit: 640m
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 512mb
+      - --maxmemory-policy
+      - volatile-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    mem_limit: 1g
+    environment:
+      POSTGRES_DB: ${TROLLRADAR_POSTGRES_DB:-trollradar}
+      POSTGRES_USER: ${TROLLRADAR_POSTGRES_USER:-trollradar}
+      POSTGRES_PASSWORD: ${TROLLRADAR_POSTGRES_PASSWORD:?set in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${TROLLRADAR_POSTGRES_USER:-trollradar} -d ${TROLLRADAR_POSTGRES_DB:-trollradar}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ingestor:
+    <<: *app
+    mem_limit: 512m
+    command: ["python", "-m", "trollradar.live.ingestor", "--metrics-port", "9101", "--tape-dir", "/data/tape"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    volumes:
+      - tape_data:/data/tape
+    healthcheck:
+      <<: *app-healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=4)"]
+
+  scorer:
+    <<: *app
+    mem_limit: 1536m
+    command: ["python", "-m", "trollradar.live.scorer", "--metrics-port", "9102"]
+    environment:
+      <<: *app-env
+      TROLLRADAR_MODEL_PATH: /app/data/model.json
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./data/model.json:/app/data/model.json:ro
+    healthcheck:
+      <<: *app-healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9102/metrics', timeout=4)"]
+
+  checker:
+    <<: *app
+    mem_limit: 1g
+    command: ["python", "-m", "trollradar.live.checker", "--metrics-port", "9103"]
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      <<: *app-healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9103/metrics', timeout=4)"]
+
+  web:
+    <<: *app
+    mem_limit: 512m
+    command: ["python", "-m", "trollradar.web.app", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./facts:/app/facts:ro
+    healthcheck:
+      <<: *app-healthcheck
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"]
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      TROLLRADAR_SITE_ADDRESS: ${TROLLRADAR_SITE_ADDRESS:-:80}
+    ports:
+      - "${TROLLRADAR_HTTP_PORT:-80}:80"
+      - "${TROLLRADAR_HTTPS_PORT:-443}:443"
+    depends_on:
+      web:
+        condition: service_healthy
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    mem_limit: 1g
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=30d
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./monitoring/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    restart: unless-stopped
+    mem_limit: 512m
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${TROLLRADAR_GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${TROLLRADAR_GRAFANA_ADMIN_PASSWORD:?set in .env}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/troll-radar.json
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./monitoring/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  redpanda_data:
+  redis_data:
+  postgres_data:
+  tape_data:
+  prometheus_data:
+  grafana_data:
+  caddy_data:
+  caddy_config:

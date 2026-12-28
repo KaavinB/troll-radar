@@ -13,15 +13,18 @@ dependencies = [
     "prometheus-client>=0.27.0",
     "psycopg[binary]>=3.3.11",
     "pyarrow>=17",
-    "pyspark>=4.0",
     "redis>=8.2.1",
     "scikit-learn>=1.5",
     "uvicorn[standard]>=0.58.0",
     "xgboost>=3.0",
 ]
 
+[project.optional-dependencies]
+train = ["pyspark>=4.0"]
+
 [dependency-groups]
 dev = [
+    "pyspark>=4.0",
     "pytest>=8",
     "pyyaml>=6.0.5",
     "ruff>=0.6",

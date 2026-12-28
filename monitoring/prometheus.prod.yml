@@ -1,0 +1,31 @@
+# Production scrape config: every target is reached by its service name on the
+# Compose network of docker-compose.prod.yml.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: redpanda
+    metrics_path: /public_metrics
+    static_configs:
+      - targets: ["redpanda:9644"]
+
+  - job_name: ingestor
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["ingestor:9101"]
+
+  - job_name: scorer
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["scorer:9102"]
+
+  - job_name: checker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["checker:9103"]
+
+  - job_name: web
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["web:8000"]
