@@ -255,11 +255,15 @@ def test_pageviews_cache_tells_a_miss_from_a_cached_none(state_store):
     assert state_store.get_pageviews("Busy page") == (True, 1234.5)
 
 
-def test_pending_revert_pops_once_across_restarts(state_store):
+def test_pending_revert_stays_until_explicitly_deleted(state_store):
     state_store.save_pending_revert(42, '{"rev_id":42}')
 
-    assert state_store.pop_pending_revert(42) == '{"rev_id":42}'
-    assert state_store.pop_pending_revert(42) is None
+    assert state_store.get_pending_revert(42) == '{"rev_id":42}'
+    assert state_store.get_pending_revert(42) == '{"rev_id":42}'
+
+    state_store.delete_pending_revert(42)
+
+    assert state_store.get_pending_revert(42) is None
 
 
 def test_rev_size_cache(state_store):

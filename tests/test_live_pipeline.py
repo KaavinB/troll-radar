@@ -368,6 +368,86 @@ def test_answer_checker_pending_revert_survives_process_restart(model):
     assert predictions.get_outcome(2)["junk"] is True
     assert restarted_checker.junk_recorded == 1
     assert [u.rev_id for u in undone] == [2]
+    assert state.get_pending_revert(2) is None
+
+
+class CrashingOutcomeStore(InMemoryPredictionStore):
+    """Fails on the first outcome insert, simulating a crash before PostgreSQL commits."""
+
+    def __init__(self):
+        super().__init__()
+        self.crashed = False
+
+    def insert_outcome(self, outcome):
+        if not self.crashed:
+            self.crashed = True
+            raise ConnectionError("Postgres went away")
+        return super().insert_outcome(outcome)
+
+
+def test_answer_checker_pending_revert_survives_crash_before_outcome_write(model):
+    state, predictions = InMemoryStateStore(), CrashingOutcomeStore()
+    undone = []
+    checker = AnswerChecker(predictions, state, on_undone=undone.append)
+    checker.handle_revert(
+        revert_of(
+            2,
+            0,
+            2,
+            undone_by_rev_id=3,
+            undone_by_user_key=REVIEWER,
+            undone_by_cluebot=False,
+            reverted_after=2 * HOUR,
+        )
+    )
+
+    with pytest.raises(ConnectionError):
+        checker.handle_edit(edit_event(2, 0, user=1, rev_sha1="new"))
+    assert state.get_pending_revert(2) is not None
+    assert predictions.get_outcome(2) is None
+
+    checker.handle_edit(edit_event(2, 0, user=1, rev_sha1="new"))
+
+    assert predictions.get_outcome(2)["junk"] is True
+    assert [u.rev_id for u in undone] == [2]
+    assert state.get_pending_revert(2) is None
+
+
+def test_answer_checker_pending_revert_survives_crash_before_undone_emit(model):
+    state, predictions = InMemoryStateStore(), InMemoryPredictionStore()
+    undone = []
+    crashed = False
+
+    def flaky_emit(event):
+        nonlocal crashed
+        if not crashed:
+            crashed = True
+            raise ConnectionError("Redpanda went away")
+        undone.append(event)
+
+    checker = AnswerChecker(predictions, state, on_undone=flaky_emit)
+    checker.handle_revert(
+        revert_of(
+            2,
+            0,
+            2,
+            undone_by_rev_id=3,
+            undone_by_user_key=REVIEWER,
+            undone_by_cluebot=False,
+            reverted_after=2 * HOUR,
+        )
+    )
+
+    with pytest.raises(ConnectionError):
+        checker.handle_edit(edit_event(2, 0, user=1, rev_sha1="new"))
+    assert predictions.get_outcome(2)["junk"] is True
+    assert state.get_pending_revert(2) is not None
+    assert undone == []
+
+    checker.handle_edit(edit_event(2, 0, user=1, rev_sha1="new"))
+
+    assert [u.rev_id for u in undone] == [2]
+    assert state.get_pending_revert(2) is None
 
 
 def test_answer_checker_skips_api_lookup_for_unrelated_old_reverts(model):

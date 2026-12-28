@@ -228,8 +228,9 @@ class AnswerChecker:
     def handle_edit(self, event: EditEvent) -> RivalRecord | None:
         """Remember the revision, retry any revert that arrived early, and ask the rival model."""
         remember_revision(event, self._state, self._predictions)
-        if raw_pending := self._state.pop_pending_revert(event.rev_id):
+        if raw_pending := self._state.get_pending_revert(event.rev_id):
             self.handle_revert(RevertEvent.from_json(raw_pending))
+            self._state.delete_pending_revert(event.rev_id)
         if self._rival is None or not event.is_scored():
             return None
         try:
@@ -409,6 +410,17 @@ def run_checker(
             if error is not None:
                 failures.append(error)
 
+        def flush_undone() -> None:
+            if not len(producer):
+                return
+            remaining = producer.flush(FLUSH_SECONDS)
+            if failures:
+                error = failures.pop(0)
+                failures.clear()
+                raise KafkaException(error)
+            if remaining:
+                raise RuntimeError(f"{remaining} undone events were not delivered in time")
+
         def emit(undone: UndoneEvent) -> None:
             producer.produce(
                 config.undone_topic,
@@ -416,6 +428,7 @@ def run_checker(
                 value=undone.to_json(),
                 on_delivery=delivered,
             )
+            flush_undone()
             stats["undone_emitted"] += 1
 
         checker = AnswerChecker(
@@ -426,15 +439,6 @@ def run_checker(
             rival_scorer=None if rival is None else rival.score,
         )
 
-        def flush_undone() -> None:
-            if not len(producer):
-                return
-            remaining = producer.flush(FLUSH_SECONDS)
-            if failures:
-                raise KafkaException(failures[0])
-            if remaining:
-                raise RuntimeError(f"{remaining} undone events were not delivered in time")
-
         def handle(event: object) -> None:
             nonlocal clock
             if isinstance(event, EditEvent):
@@ -442,7 +446,6 @@ def run_checker(
                 stats["edits_indexed"] += 1
                 rival_record = checker.handle_edit(event)
                 stats["rival_scored"] += rival_record is not None and rival_record.risk is not None
-                flush_undone()
                 return
             if not isinstance(event, RevertEvent):
                 return
@@ -450,7 +453,6 @@ def run_checker(
             stats["reverts_seen"] += 1
             REVERTS_SEEN.inc()
             checker.handle_revert(event)
-            flush_undone()
 
         def settle() -> None:
             if clock:

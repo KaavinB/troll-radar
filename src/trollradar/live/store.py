@@ -92,7 +92,9 @@ class StateStore(Protocol):
 
     def save_pending_revert(self, rev_id: int, payload_json: str) -> None: ...
 
-    def pop_pending_revert(self, rev_id: int) -> str | None: ...
+    def get_pending_revert(self, rev_id: int) -> str | None: ...
+
+    def delete_pending_revert(self, rev_id: int) -> None: ...
 
     def close(self) -> None: ...
 
@@ -171,8 +173,11 @@ class InMemoryStateStore(_Closing):
     def save_pending_revert(self, rev_id: int, payload_json: str) -> None:
         self._pending_reverts[rev_id] = payload_json
 
-    def pop_pending_revert(self, rev_id: int) -> str | None:
-        return self._pending_reverts.pop(rev_id, None)
+    def get_pending_revert(self, rev_id: int) -> str | None:
+        return self._pending_reverts.get(rev_id)
+
+    def delete_pending_revert(self, rev_id: int) -> None:
+        self._pending_reverts.pop(rev_id, None)
 
 
 # KEYS[1] is the marker that makes the event count once; KEYS[2..] are memory hashes, one per
@@ -337,8 +342,11 @@ class RedisStateStore(_Closing):
     def save_pending_revert(self, rev_id: int, payload_json: str) -> None:
         self._redis.set(self._key("pending_revert", rev_id), payload_json, ex=int(HOUR))
 
-    def pop_pending_revert(self, rev_id: int) -> str | None:
-        return self._redis.getdel(self._key("pending_revert", rev_id))
+    def get_pending_revert(self, rev_id: int) -> str | None:
+        return self._redis.get(self._key("pending_revert", rev_id))
+
+    def delete_pending_revert(self, rev_id: int) -> None:
+        self._redis.delete(self._key("pending_revert", rev_id))
 
     def close(self) -> None:
         self._redis.close()
