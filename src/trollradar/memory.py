@@ -7,10 +7,12 @@ Counts fade instead of using fixed windows: a count with a 7-day half-life is wo
 a week later. That needs a few numbers per page instead of a list of past edits.
 """
 
+import math
 from typing import Self
 
 HOUR = 3600.0
 DAY = 24 * HOUR
+MAX_STORED_COUNT = 1e30
 
 # (what is counted, half-life in seconds)
 PAGE_COUNTS = (
@@ -71,9 +73,11 @@ class FadingCounts:
         self.at = 0.0
 
     def read(self, now: float) -> list[float]:
-        gap = now - self.at
+        gap = max(now - self.at, 0.0)
         return [
-            value and value * 0.5 ** (gap / half_life)
+            value * 0.5 ** (gap / half_life)
+            if value and math.isfinite(value) and abs(value) <= MAX_STORED_COUNT
+            else 0.0
             for value, half_life in zip(self.values, self.half_lives, strict=True)
         ]
 
@@ -81,7 +85,7 @@ class FadingCounts:
         self.values = [
             value + amount for value, amount in zip(self.read(now), amounts, strict=True)
         ]
-        self.at = now
+        self.at = max(now, self.at)
 
     def to_dict(self) -> dict:
         return {"half_lives": list(self.half_lives), "values": list(self.values), "at": self.at}
@@ -99,7 +103,7 @@ def _amounts(counts: tuple, **what: float) -> tuple[float, ...]:
 
 
 def _hours_since(now: float, then: float | None) -> float:
-    return LONG_AGO if then is None else (now - then) / HOUR
+    return LONG_AGO if then is None else max(now - then, 0.0) / HOUR
 
 
 def _restore_counts(data: dict, counts: tuple) -> FadingCounts:

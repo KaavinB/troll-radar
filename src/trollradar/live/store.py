@@ -8,6 +8,7 @@ twins ignore expiry times.
 
 import copy
 import json
+import math
 import statistics
 from dataclasses import asdict, fields
 from typing import Protocol, Self
@@ -22,6 +23,7 @@ from trollradar.live.records import OutcomeRecord, PredictionRecord, RivalRecord
 from trollradar.memory import (
     DAY,
     HOUR,
+    MAX_STORED_COUNT,
     PAGE_COUNTS,
     USER_COUNTS,
     PageMemory,
@@ -196,10 +198,15 @@ for i, update in ipairs(plan.updates) do
     names[j + 1] = 'c' .. j
   end
   local stored = redis.call('HMGET', key, unpack(names))
-  local gap = at - (tonumber(stored[1]) or 0)
-  local fields = {'at', string.format('%.17g', at)}
+  local prev_at = tonumber(stored[1]) or 0
+  local eff_at = math.max(at, prev_at)
+  local gap = eff_at - prev_at
+  local fields = {'at', string.format('%.17g', eff_at)}
   for j, hl in ipairs(update.half_lives) do
     local v = tonumber(stored[j + 1]) or 0
+    if v ~= v or v == math.huge or v == -math.huge or math.abs(v) > 1e30 then
+      v = 0
+    end
     local faded = v ~= 0 and v * (0.5 ^ (gap / hl)) or 0
     fields[#fields + 1] = names[j + 1]
     fields[#fields + 1] = string.format('%.17g', faded + update.amounts[j])
@@ -231,10 +238,15 @@ def _optional(value: str | None, cast):
     return None if value is None else cast(value)
 
 
+def _safe_count(raw: str | None) -> float:
+    value = float(raw) if raw is not None else 0.0
+    return value if math.isfinite(value) and abs(value) <= MAX_STORED_COUNT else 0.0
+
+
 def _counts(stored: dict[str, str], half_lives: tuple[float, ...]) -> dict:
     return {
         "half_lives": half_lives,
-        "values": [float(stored.get(f"c{i}", 0.0)) for i in range(1, len(half_lives) + 1)],
+        "values": [_safe_count(stored.get(f"c{i}")) for i in range(1, len(half_lives) + 1)],
         "at": float(stored.get("at", 0.0)),
     }
 

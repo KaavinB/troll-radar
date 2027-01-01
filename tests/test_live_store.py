@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import uuid
 
@@ -204,6 +205,37 @@ def test_duplicate_edit_is_counted_once(state_store):
     assert state_store.get_page_memory(1).counts.values[0] == 1.0
     assert state_store.get_page_memory(1).last_edit == START
     assert state_store.get_user_memory(7).counts.values[0] == 1.0
+
+
+def test_out_of_order_ancient_edit_never_overflows_fading_counts(state_store):
+    """Undeleted historical Wikipedia revisions can arrive years behind the page's latest edit."""
+    ancient = START - 20 * 365 * DAY
+    state_store.record_edit_memory(1, 1, 7, START, is_new=True)
+    state_store.record_edit_memory(2, 1, 7, ancient, is_new=True)
+
+    page = state_store.get_page_memory(1)
+    user = state_store.get_user_memory(7)
+
+    assert page.counts.at == START
+    assert user.counts.at == START
+    assert all(math.isfinite(v) and v <= 10.0 for v in page.counts.values)
+    assert all(math.isfinite(v) and v <= 10.0 for v in user.counts.values)
+    assert all(math.isfinite(v) for v in page.features(ancient, 7))
+    assert all(math.isfinite(v) for v in user.features(ancient))
+    assert page.features(ancient, 7)[11] >= 0.0  # page_hours_since_edit
+
+
+def test_fading_counts_self_heals_corrupted_inf_and_huge_values():
+    page = PageMemory()
+    page.counts.at = START
+    page.counts.values[0] = float("inf")
+    page.counts.values[1] = float("nan")
+    page.counts.values[2] = 1e99
+
+    features = page.features(START + HOUR, 7)
+
+    assert all(math.isfinite(v) and abs(v) <= 1e30 for v in features)
+    assert page.counts.read(START + HOUR)[:3] == [0.0, 0.0, 0.0]
 
 
 def test_duplicate_undone_is_counted_once(state_store):
