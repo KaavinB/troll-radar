@@ -2,6 +2,7 @@ import json
 import os
 import re
 import uuid
+from itertools import pairwise
 
 import psycopg
 import pytest
@@ -10,11 +11,18 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from trollradar.facts import FACTS_DIR
+from trollradar.live.config import LiveConfig
 from trollradar.live.records import OutcomeRecord, PredictionRecord, RivalRecord
 from trollradar.live.store import InMemoryPredictionStore, PostgresStore
 from trollradar.training.rival import MODEL as RIVAL_MODEL
 from trollradar.web.app import STATIC_DIR, create_app
-from trollradar.web.queries import backtest_scoreboard, live_scoreboard
+from trollradar.web.queries import (
+    backtest_scoreboard,
+    calibrate_rival_risk,
+    edit_detail,
+    live_scoreboard,
+    queue_items,
+)
 
 START = 1_790_000_000
 POSTGRES_DSN = os.environ.get(
@@ -142,16 +150,31 @@ def test_svg_assets_have_a_viewbox_and_svg_type(page_client, path):
 def test_page_has_specific_metadata(page_client):
     html = page_client.get("/").text
 
-    assert "<title>Troll Radar — Live Wikipedia Undo-Risk Queue</title>" in html
+    assert "<title>Troll Radar: Live Wikipedia Undo-Risk Queue</title>" in html
     assert 'property="og:image" content="/og-image.svg"' in html
     assert 'name="twitter:card" content="summary_large_image"' in html
     assert 'rel="icon" href="/favicon.svg"' in html
 
 
+def test_page_explains_itself_to_a_first_time_visitor(page_client):
+    html = page_client.get("/").text
+
+    assert re.search(r'<details [^>]*id="guide"[^>]* open>', html)
+    assert "How this page works" in html
+    assert 'href="https://github.com/KaavinB/troll-radar"' in html
+
+
+@pytest.mark.parametrize("name", ["index.html", "app.js", "styles.css", "og-image.svg"])
+def test_web_assets_contain_no_em_dashes(name):
+    text = (STATIC_DIR / name).read_text(encoding="utf-8")
+
+    assert "\u2014" not in text
+
+
 @pytest.mark.parametrize("name", ["index.html", "app.js"])
 def test_public_copy_never_labels_editors(name):
     text = (STATIC_DIR / name).read_text()
-    for allowed in ("Troll Radar", "AbortController"):
+    for allowed in ("Troll Radar", "github.com/KaavinB/troll-radar", "AbortController"):
         text = text.replace(allowed, "")
 
     assert [word for word in BANNED_WORDS if word in text.lower()] == []
@@ -219,6 +242,8 @@ def test_queue_item_holds_only_public_fields(client, store):
         "daily_views",
         "expected_views_at_risk",
         "rival_risk",
+        "rival_calibrated_risk",
+        "rival_flagged",
         "status",
         "seconds_up",
         "model_version",
@@ -226,7 +251,8 @@ def test_queue_item_holds_only_public_fields(client, store):
     assert item["display_title"] == "Ann Wagner"
     assert item["diff_url"] == "https://en.wikipedia.org/w/index.php?diff=7"
     assert item["article_url"] == "https://en.wikipedia.org/wiki/Ann_Wagner"
-    assert item["rival_risk"] == 0.4
+    assert (item["rival_risk"], item["rival_flagged"]) == (0.4, False)
+    assert item["rival_calibrated_risk"] == calibrate_rival_risk(0.4)
     assert item["top_factors"][0] == {
         "feature": "user_undone_30d",
         "label": "Editor's edits undone, 30 days",
@@ -251,13 +277,13 @@ def test_queue_sorts_and_filters_flagged(client, queue_store, params, expected):
 
 @pytest.fixture
 def compared_store(store):
-    # (rev_id, our risk, Wikipedia's AI risk, outcome)
+    # (rev_id, our risk, Wikipedia's AI risk, outcome). Only 2 and 3 were flagged by one model.
     edits = [
-        (1, 0.90, 0.80, None),
-        (2, 0.10, 0.70, undone(2)),
-        (3, 0.75, 0.25, undone(3, undo_stood=False)),
+        (1, 0.45, 0.95, None),
+        (2, 0.02, 0.95, undone(2)),
+        (3, 0.72, 0.65, undone(3, undo_stood=False)),
         (4, 0.95, None, stood(4)),
-        (5, 0.25, 0.75, None),
+        (5, 0.02, 0.70, None),
         (6, 0.20, None, undone(6, undone_by_cluebot=True)),
     ]
     for rev_id, risk, rival_risk, outcome in edits:
@@ -274,7 +300,7 @@ def compared_store(store):
     [
         ("flagged", [4, 3, 1]),
         ("undone", [6, 3, 2]),
-        ("disagreements", [5, 3, 2, 1]),
+        ("disagreements", [3, 2]),
         ("all", [6, 5, 4, 3, 2, 1]),
     ],
 )
@@ -286,14 +312,160 @@ def test_queue_view_picks_the_rows_whatever_flagged_says(
 
 
 def test_queue_sorts_by_disagreement_with_unscored_rows_last(client, compared_store):
-    assert queue_ids(client, view="all", sort="disagreement") == [2, 5, 3, 1, 6, 4]
+    assert queue_ids(client, view="all", sort="disagreement") == [2, 3, 5, 1, 6, 4]
     assert queue_ids(client, sort="disagreement") == [3, 1, 4]
 
 
 def test_queue_view_combines_with_search_and_limit(client, compared_store):
     assert queue_ids(client, view="undone", q="page_2") == [2]
     assert queue_ids(client, view="undone", q="4") == []
-    assert queue_ids(client, view="disagreements", sort="disagreement", limit=2) == [2, 5]
+    assert queue_ids(client, view="disagreements", q="page_3") == [3]
+    assert queue_ids(client, view="disagreements", sort="disagreement", limit=1) == [2]
+
+
+@pytest.mark.parametrize(
+    ("risk", "rival_risk", "rival_flagged", "disagreements"),
+    [
+        (0.02, 0.70, False, []),
+        (0.45, 0.95, True, []),
+        (0.72, 0.65, False, [1]),
+        (0.02, 0.95, True, [1]),
+        (0.02, 0.844, True, [1]),
+    ],
+    ids=["neither", "both", "only-ours", "only-rival", "rival-exactly-at-cutoff"],
+)
+def test_models_disagree_only_when_one_of_them_flags_the_edit(
+    client, store, risk, rival_risk, rival_flagged, disagreements
+):
+    store.insert_prediction(prediction(1, risk=risk))
+    store.insert_rival_prediction(rival(1, rival_risk))
+
+    queued = client.get("/api/queue", params={"view": "all"}).json()["items"][0]
+    detail = client.get("/api/edits/1").json()
+
+    assert (queued["rival_flagged"], detail["rival_flagged"]) == (rival_flagged, rival_flagged)
+    assert queue_ids(client, view="disagreements") == disagreements
+
+
+@pytest.mark.parametrize(
+    ("raw", "calibrated"),
+    [(0.50, 0.073), (0.70, 0.150), (0.844, 0.283), (0.95, 0.568), (0.99, 0.864)],
+)
+def test_calibration_matches_the_october_fit(raw, calibrated):
+    assert calibrate_rival_risk(raw) == pytest.approx(calibrated, abs=0.001)
+
+
+@pytest.mark.parametrize("raw", [None, float("nan"), float("inf"), float("-inf")])
+def test_calibration_of_a_missing_score_is_none(raw):
+    assert calibrate_rival_risk(raw) is None
+
+
+@pytest.mark.parametrize("raw", [0.0, 1.0])
+def test_calibration_of_an_extreme_score_is_a_valid_probability(raw):
+    assert 0.0 < calibrate_rival_risk(raw) < 1.0
+
+
+def test_calibration_keeps_the_ranking_of_wikipedias_ai():
+    raw = [0.01, 0.1, 0.3, 0.5, 0.7, 0.844, 0.9, 0.95, 0.99]
+
+    calibrated = [calibrate_rival_risk(score) for score in raw]
+
+    assert all(low < high for low, high in pairwise(calibrated))
+
+
+def test_api_returns_the_calibrated_score_beside_the_raw_one(client, store):
+    store.insert_prediction(prediction(1))
+    store.insert_rival_prediction(rival(1, 0.70))
+
+    queued = client.get("/api/queue").json()["items"][0]
+    detail = client.get("/api/edits/1").json()
+
+    for item in (queued, detail):
+        assert item["rival_risk"] == 0.70
+        assert item["rival_calibrated_risk"] == pytest.approx(0.150, abs=0.001)
+
+
+def test_rival_flagged_is_none_without_a_score_from_wikipedias_ai(client, store):
+    store.insert_prediction(prediction(1))
+    store.insert_prediction(prediction(2))
+    store.insert_rival_prediction(rival(2, None))
+
+    queued = client.get("/api/queue").json()["items"]
+    details = [client.get(f"/api/edits/{rev_id}").json() for rev_id in (1, 2)]
+
+    assert [item["rival_flagged"] for item in queued + details] == [None] * 4
+    assert [item["rival_calibrated_risk"] for item in queued + details] == [None] * 4
+
+
+def insert_pairs(store, pairs):
+    for rev_id, risk, rival_risk in pairs:
+        store.insert_prediction(prediction(rev_id, risk=risk))
+        store.insert_rival_prediction(rival(rev_id, rival_risk))
+
+
+def test_disagreement_sort_puts_a_narrow_split_above_a_wide_gap_that_agrees(client, store):
+    insert_pairs(store, [(1, 0.40, 0.80), (2, 0.02, 0.70), (3, 0.72, 0.65)])
+
+    assert queue_ids(client, view="all", sort="disagreement") == [3, 1, 2]
+
+
+def test_disagreement_sort_measures_each_score_from_its_own_cutoff(client, store):
+    # Raw gaps are 0.07, 0.35 and 0.65. Measured from the cutoffs they are 0.78, 0.97 and 0.89.
+    insert_pairs(store, [(1, 0.72, 0.65), (2, 0.40, 0.05), (3, 0.30, 0.95)])
+
+    assert queue_ids(client, view="disagreements", sort="disagreement") == [2, 3, 1]
+
+
+def test_disagreement_sort_breaks_ties_by_newest_edit_then_revision(client, store):
+    for rev_id, edit_at in [(1, START + 60), (2, START), (3, START)]:
+        store.insert_prediction(prediction(rev_id, risk=0.72, edit_at=edit_at))
+        store.insert_rival_prediction(rival(rev_id, 0.65))
+
+    assert queue_ids(client, view="disagreements", sort="disagreement") == [1, 3, 2]
+
+
+def test_configured_cutoffs_reach_every_endpoint(store):
+    config = LiveConfig(flag_cutoff=0.9, rival_flag_cutoff=0.5)
+    client = TestClient(create_app(store, config=config))
+    # With the default cutoffs all three would be splits, and 2 would rank above 1.
+    insert_pairs(store, [(1, 0.98, 0.45), (2, 0.92, 0.20), (3, 0.95, 0.60)])
+
+    live = client.get("/api/scoreboard").json()["live"]
+
+    assert queue_ids(client, view="disagreements", sort="disagreement") == [1, 2]
+    assert client.get("/api/queue", params={"q": "3"}).json()["items"][0]["rival_flagged"] is True
+    assert client.get("/api/edits/3").json()["rival_flagged"] is True
+    assert (live["flag_cutoff"], live["rival_flag_cutoff"]) == (0.9, 0.5)
+    assert live["rival_calibrated_cutoff"] == pytest.approx(0.073, abs=0.001)
+
+
+def test_scoreboard_reports_both_default_cutoffs(client):
+    live = client.get("/api/scoreboard").json()["live"]
+
+    assert (live["flag_cutoff"], live["rival_flag_cutoff"]) == (0.381, 0.844)
+    assert live["rival_calibrated_cutoff"] == pytest.approx(0.283, abs=0.001)
+
+
+def test_rival_flag_cutoff_is_read_from_the_environment(monkeypatch):
+    monkeypatch.setenv("TROLLRADAR_RIVAL_FLAG_CUTOFF", "0.7")
+
+    assert LiveConfig.from_env().rival_flag_cutoff == 0.7
+
+
+@pytest.mark.parametrize("cutoff", [0.0, 1.0, -0.1, 1.1, float("nan")])
+def test_queries_reject_a_cutoff_that_is_not_between_0_and_1(cutoff):
+    store = InMemoryPredictionStore()
+
+    with pytest.raises(ValueError):
+        queue_items(store, flag_cutoff=cutoff)
+    with pytest.raises(ValueError):
+        queue_items(store, rival_flag_cutoff=cutoff)
+    with pytest.raises(ValueError):
+        edit_detail(store, 1, rival_flag_cutoff=cutoff)
+    with pytest.raises(ValueError):
+        live_scoreboard(store, flag_cutoff=cutoff)
+    with pytest.raises(ValueError):
+        live_scoreboard(store, rival_flag_cutoff=cutoff)
 
 
 def test_disagreements_leave_out_failed_calls_to_wikipedias_ai(client, store):

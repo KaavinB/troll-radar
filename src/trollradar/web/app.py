@@ -172,6 +172,8 @@ def create_app(
             view=view,
             query=q,
             limit=limit,
+            flag_cutoff=config.flag_cutoff,
+            rival_flag_cutoff=config.rival_flag_cutoff,
         )
         return {
             "items": items,
@@ -183,7 +185,9 @@ def create_app(
 
     @app.get("/api/edits/{rev_id:int}")
     def edit(request: Request, rev_id: int) -> dict:
-        detail = queries.edit_detail(current_store(request), rev_id)
+        detail = queries.edit_detail(
+            current_store(request), rev_id, rival_flag_cutoff=config.rival_flag_cutoff
+        )
         if detail is None:
             raise HTTPException(status_code=404, detail="No scored edit has that revision id")
         return detail
@@ -191,7 +195,11 @@ def create_app(
     @app.get("/api/scoreboard")
     def scoreboard(request: Request) -> dict:
         return {
-            "live": queries.live_scoreboard(current_store(request), config.flag_cutoff),
+            "live": queries.live_scoreboard(
+                current_store(request),
+                flag_cutoff=config.flag_cutoff,
+                rival_flag_cutoff=config.rival_flag_cutoff,
+            ),
             "backtest": queries.backtest_scoreboard(facts_dir),
         }
 

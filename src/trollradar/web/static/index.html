@@ -3,20 +3,20 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Troll Radar — Live Wikipedia Undo-Risk Queue</title>
-  <meta name="description" content="Scores new-user edits on English Wikipedia seconds after save and orders them by estimated reader exposure.">
+  <title>Troll Radar: Live Wikipedia Undo-Risk Queue</title>
+  <meta name="description" content="Scores new-user edits on English Wikipedia seconds after save, predicts whether volunteers will undo them within 48 hours, and compares against Wikipedia's own AI.">
   <meta name="theme-color" content="#F6F8FA">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Troll Radar — Live Wikipedia Undo-Risk Queue">
-  <meta property="og:description" content="New-user edits on English Wikipedia, scored seconds after save and ordered by how many readers may see them before they are undone.">
+  <meta property="og:title" content="Troll Radar: Live Wikipedia Undo-Risk Queue">
+  <meta property="og:description" content="Scores new-user edits on English Wikipedia seconds after save, predicts whether volunteers will undo them within 48 hours, and compares against Wikipedia's own AI.">
   <meta property="og:image" content="/og-image.svg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="Troll Radar: a queue of Wikipedia edits ranked by undo risk and daily readers.">
+  <meta property="og:image:alt" content="Troll Radar: a table of Wikipedia edits with their undo risk, daily views and status.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Troll Radar — Live Wikipedia Undo-Risk Queue">
-  <meta name="twitter:description" content="New-user edits on English Wikipedia, scored seconds after save and ordered by estimated reader exposure.">
+  <meta name="twitter:title" content="Troll Radar: Live Wikipedia Undo-Risk Queue">
+  <meta name="twitter:description" content="Scores new-user edits on English Wikipedia seconds after save, predicts whether volunteers will undo them within 48 hours, and compares against Wikipedia's own AI.">
   <meta name="twitter:image" content="/og-image.svg">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -30,7 +30,11 @@
   <header class="masthead">
     <div class="masthead-text">
       <h1>Troll Radar</h1>
-      <p class="subtitle">Scores edits by new users on English Wikipedia seconds after they are saved, flags the ones likely to be undone within 48 hours, and compares against Wikipedia's own AI. <a href="#scoreboard">How often is it right?</a></p>
+      <p class="subtitle">Anyone can edit English Wikipedia, and volunteer editors regularly revert mistakes and disruptive changes. Seconds after a newer editor saves a change, this model predicts whether it will be undone within 48 hours and compares against Wikipedia's own AI, without reading the edit text.</p>
+      <p class="masthead-links">
+        <a href="#scoreboard">How often is it right?</a>
+        <a href="https://github.com/KaavinB/troll-radar" target="_blank" rel="noopener noreferrer">Source code on GitHub <span aria-hidden="true">↗</span><span class="visually-hidden"> (opens in a new tab)</span></a>
+      </p>
     </div>
     <div class="masthead-controls">
       <p class="freshness" id="freshness">Connecting…</p>
@@ -45,10 +49,28 @@
     <noscript><p class="banner">This page loads live data with JavaScript, which is turned off in this browser.</p></noscript>
     <div class="banner" id="error" role="alert" hidden></div>
 
+    <details class="guide" id="guide" open>
+      <summary class="guide-toggle"><h2>How this page works</h2></summary>
+      <div class="guide-grid">
+        <div>
+          <h3>Live from Wikipedia</h3>
+          <p>Every new-user edit on English Wikipedia streams in seconds after save. Our model scores undo risk from edit metadata, page history, and editor history, never the text of the edit.</p>
+        </div>
+        <div>
+          <h3>Two models, one scale</h3>
+          <p>Each row compares our score against Wikipedia's own AI, calibrated to the same 0% to 100% chance of being undone. The vertical tick on each bar marks that model's flag cutoff.</p>
+        </div>
+        <div>
+          <h3>Inspect any row</h3>
+          <p>Click an edit to view the live Wikipedia diff and the signals behind its score. Scores lock at save time. Undos show right away; accuracy is graded after 48 hours.</p>
+        </div>
+      </div>
+    </details>
+
     <section class="pulse" aria-label="Live summary">
       <dl class="pulse-stats">
         <div>
-          <dt>Scored</dt>
+          <dt>Edits scored</dt>
           <dd id="pulse-scored">–</dd>
           <dd class="pulse-note">since this run began</dd>
         </div>
@@ -124,7 +146,7 @@
               <thead>
                 <tr>
                   <th scope="col" class="col-article" id="th-article"><button type="button" class="col-sort" data-sort="recent" title="Sort by most recent"><span class="col-label">Article</span><span class="sort-arrow" aria-hidden="true"></span></button></th>
-                  <th scope="col" class="col-risk" id="th-risk"><button type="button" class="col-sort" data-sort="risk" title="Sort by highest undo risk"><span class="col-label">Undo risk</span><span class="sort-arrow" aria-hidden="true"></span></button></th>
+                  <th scope="col" class="col-risk" id="th-risk"><button type="button" class="col-sort" data-sort="risk" title="Sort by highest undo risk"><span class="col-label">Undo risk</span><span class="sort-arrow" aria-hidden="true"></span></button><button type="button" class="explain" data-explain="scales" aria-label="Why are the two flag cutoffs different?" aria-expanded="false">?</button></th>
                   <th scope="col" class="col-views" id="th-views"><button type="button" class="col-sort" data-sort="views_at_risk" title="Sort by views at risk (risk × daily views)"><span class="col-label">Daily views</span><span class="sort-arrow" aria-hidden="true"></span></button></th>
                   <th scope="col" class="col-reason">Why</th>
                   <th scope="col" class="col-status">Status <button type="button" class="explain" data-explain="check" aria-label="What is the 48-hour check?" aria-expanded="false">?</button></th>
@@ -136,7 +158,7 @@
           </div>
           <div class="inspector-side" id="inspector-side" hidden>
             <div class="inspector-placeholder" id="inspector-placeholder">
-              <p>Select any edit to view its live Wikipedia diff, risk factors, and comparison with Wikipedia's AI.</p>
+              <p>Click any edit in the table to see what changed on Wikipedia, which signals pushed its risk up or down, and how our model compares with Wikipedia's AI.</p>
               <p><kbd>J</kbd> <kbd>K</kbd> or <kbd>↓</kbd> <kbd>↑</kbd> step through edits. <kbd>Esc</kbd> closes one.</p>
             </div>
           </div>
@@ -187,11 +209,11 @@
       <td class="cell-risk">
         <div class="versus">
           <span class="risk"><span class="visually-hidden">Our model </span><span class="risk-value"></span></span>
-          <span class="bar-track" aria-hidden="true"><span class="bar"></span></span>
+          <span class="bar-track" aria-hidden="true"><span class="bar"></span><span class="bar-cutoff" aria-hidden="true"></span></span>
           <span class="rival-risk"></span>
-          <span class="bar-track" aria-hidden="true"><span class="bar rival"></span></span>
+          <span class="bar-track" aria-hidden="true"><span class="bar rival"></span><span class="bar-cutoff" aria-hidden="true"></span></span>
         </div>
-        <span class="gap-pill" hidden></span>
+        <span class="split-pill" hidden></span>
       </td>
       <td class="cell-views"><span class="views-main"></span><span class="views-sub" hidden></span></td>
       <td class="cell-reason"></td>

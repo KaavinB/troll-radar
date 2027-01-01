@@ -26,6 +26,16 @@ from trollradar.training.rival import MODEL as RIVAL_MODEL
 Sort = Literal["views_at_risk", "risk", "recent", "disagreement"]
 View = Literal["flagged", "undone", "disagreements", "all"]
 
+# Each model flags at the score where it catches half of the undone edits. Their raw scores are on
+# different scales, so they are only compared through these cut-offs.
+DEFAULT_FLAG_CUTOFF = 0.381
+DEFAULT_RIVAL_FLAG_CUTOFF = 0.844
+
+# Platt scaling fitted on 11,934 random October 2026 edits. It turns the raw score from Wikipedia's
+# AI into a chance of being undone, like our own score, without changing how it ranks edits.
+RIVAL_PLATT_SLOPE = 0.956650
+RIVAL_PLATT_INTERCEPT = -2.543813
+
 ACTIVITY_BUCKETS = 12
 ACTIVITY_BUCKET_SECONDS = 300
 
@@ -109,45 +119,79 @@ _SELECT = (
     " LEFT JOIN rival_predictions r ON r.rev_id = p.rev_id AND r.model_name = %(rival_model)s"
 )
 
+
+def _cutoff_margin(score: float, cutoff: float) -> float:
+    """How far a score is from its cut-off: -1 at score 0, 0 at the cut-off, +1 at score 1."""
+    if score >= cutoff:
+        return (score - cutoff) / (1.0 - cutoff)
+    return (score - cutoff) / cutoff
+
+
+def _cutoff_margin_sql(score: str, cutoff: str) -> str:
+    return (
+        f"CASE WHEN {score} >= {cutoff} THEN ({score} - {cutoff}) / (1.0 - {cutoff}) "
+        f"ELSE ({score} - {cutoff}) / {cutoff} END"
+    )
+
+
+def _is_split(row: dict, rival_flag_cutoff: float) -> bool:
+    """Whether exactly one model flagged an edit that both scored."""
+    if row["rival_risk"] is None:
+        return False
+    return bool(row["flagged"]) != (row["rival_risk"] >= rival_flag_cutoff)
+
+
+def _disagreement_key(row: dict, flag_cutoff: float, rival_flag_cutoff: float) -> tuple:
+    if row["rival_risk"] is None:
+        return (True, False, 0.0, -row["edit_at"], -row["rev_id"])
+    gap = abs(
+        _cutoff_margin(row["risk"], flag_cutoff)
+        - _cutoff_margin(row["rival_risk"], rival_flag_cutoff)
+    )
+    return (False, not _is_split(row, rival_flag_cutoff), -gap, -row["edit_at"], -row["rev_id"])
+
+
+_SPLIT_SQL = "p.flagged <> (r.risk >= %(rival_cutoff)s)"
+
 _ORDER_SQL: dict[str, str] = {
     "views_at_risk": (
         "p.expected_views_at_risk DESC NULLS LAST, p.risk DESC, p.edit_at DESC, p.rev_id DESC"
     ),
     "risk": "p.risk DESC, p.edit_at DESC, p.rev_id DESC",
     "recent": "p.edit_at DESC, p.rev_id DESC",
-    "disagreement": "ABS(p.risk - r.risk) DESC NULLS LAST, p.edit_at DESC, p.rev_id DESC",
+    "disagreement": (
+        f"(r.risk IS NULL), ({_SPLIT_SQL}) DESC, "
+        f"ABS({_cutoff_margin_sql('p.risk', '%(flag_cutoff)s')}"
+        f" - {_cutoff_margin_sql('r.risk', '%(rival_cutoff)s')}) DESC, "
+        "p.edit_at DESC, p.rev_id DESC"
+    ),
 }
 
 _ORDER_KEY = {
-    "views_at_risk": lambda row: (
+    "views_at_risk": lambda row, *_: (
         row["expected_views_at_risk"] is None,
         -(row["expected_views_at_risk"] or 0.0),
         -row["risk"],
         -row["edit_at"],
         -row["rev_id"],
     ),
-    "risk": lambda row: (-row["risk"], -row["edit_at"], -row["rev_id"]),
-    "recent": lambda row: (-row["edit_at"], -row["rev_id"]),
-    "disagreement": lambda row: (
-        row["rival_risk"] is None,
-        0.0 if row["rival_risk"] is None else -abs(row["risk"] - row["rival_risk"]),
-        -row["edit_at"],
-        -row["rev_id"],
-    ),
+    "risk": lambda row, *_: (-row["risk"], -row["edit_at"], -row["rev_id"]),
+    "recent": lambda row, *_: (-row["edit_at"], -row["rev_id"]),
+    "disagreement": _disagreement_key,
 }
 
 _VIEW_SQL: dict[str, str] = {
     "flagged": "p.flagged",
     "undone": "(o.settled_at IS NOT NULL AND o.junk)",
-    "disagreements": "r.risk IS NOT NULL",
+    "disagreements": f"(r.risk IS NOT NULL AND ({_SPLIT_SQL}))",
     "all": "TRUE",
 }
 
 _VIEW_FILTER = {
-    "flagged": lambda row: row["flagged"],
-    "undone": lambda row: row["settled_at"] is not None and row["junk"],
-    "disagreements": lambda row: row["rival_risk"] is not None,
-    "all": lambda row: True,
+    "flagged": lambda row, _: row["flagged"],
+    "undone": lambda row, _: row["settled_at"] is not None and row["junk"],
+    "disagreements": _is_split,
+    "all": lambda row, _: True,
 }
 
 
@@ -157,6 +201,31 @@ def _finite(value: float | None) -> float | None:
         return None
     value = float(value)
     return value if math.isfinite(value) else None
+
+
+def calibrate_rival_risk(
+    raw: float | None,
+    *,
+    slope: float = RIVAL_PLATT_SLOPE,
+    intercept: float = RIVAL_PLATT_INTERCEPT,
+) -> float | None:
+    """The chance of being undone within 48 hours that a raw score from Wikipedia's AI stands for.
+    A missing or non-finite score stays None."""
+    raw = _finite(raw)
+    if raw is None:
+        return None
+    score = min(max(raw, 1e-6), 1.0 - 1e-6)
+    z = slope * math.log(score / (1.0 - score)) + intercept
+    if z >= 0:
+        return 1.0 / (1.0 + math.exp(-z))
+    ez = math.exp(z)
+    return ez / (1.0 + ez)
+
+
+def _check_cutoffs(*cutoffs: float) -> None:
+    for cutoff in cutoffs:
+        if not 0.0 < cutoff < 1.0:
+            raise ValueError(f"a flag cut-off must be between 0 and 1, got {cutoff!r}")
 
 
 def _normalize_title(text: str) -> str:
@@ -202,8 +271,9 @@ def _factors(stored: list) -> list[dict]:
     ]
 
 
-def _public_item(row: dict) -> dict:
+def _public_item(row: dict, *, rival_flag_cutoff: float = DEFAULT_RIVAL_FLAG_CUTOFF) -> dict:
     title = row["page_title"]
+    rival_risk = _finite(row["rival_risk"])
     junk = row["settled_at"] is not None and row["junk"]
     return {
         "rev_id": row["rev_id"],
@@ -221,7 +291,9 @@ def _public_item(row: dict) -> dict:
         "top_factors": _factors(row["top_factors"]),
         "daily_views": _finite(row["daily_views"]),
         "expected_views_at_risk": _finite(row["expected_views_at_risk"]),
-        "rival_risk": _finite(row["rival_risk"]),
+        "rival_risk": rival_risk,
+        "rival_calibrated_risk": calibrate_rival_risk(rival_risk),
+        "rival_flagged": None if rival_risk is None else bool(rival_risk >= rival_flag_cutoff),
         "status": _status(row),
         "seconds_up": int(row["seconds_up"]) if junk and row["seconds_up"] is not None else None,
         "model_version": row["model_version"],
@@ -236,10 +308,16 @@ def queue_items(
     view: View | None = None,
     query: str = "",
     limit: int = 50,
+    flag_cutoff: float = DEFAULT_FLAG_CUTOFF,
+    rival_flag_cutoff: float = DEFAULT_RIVAL_FLAG_CUTOFF,
 ) -> list[dict]:
     """Scored edits for the queue. `flagged_only` picks the rows unless a `view` is given. A
     query of digits matches a revision id; any other text matches part of the article title,
-    ignoring case and treating `_` as a space."""
+    ignoring case and treating `_` as a space.
+
+    The disagreements view keeps edits that exactly one model flagged. The disagreement sort puts
+    those first, then the widest gap between the two scores, each measured from its own cut-off."""
+    _check_cutoffs(flag_cutoff, rival_flag_cutoff)
     if sort not in _ORDER_SQL:
         raise ValueError(f"unknown sort {sort!r}")
     if view is None:
@@ -255,11 +333,11 @@ def queue_items(
         rows = [
             row
             for row in _memory_rows(store)
-            if _VIEW_FILTER[view](row)
+            if _VIEW_FILTER[view](row, rival_flag_cutoff)
             and (rev_id is None or row["rev_id"] == rev_id)
             and (title is None or title in _normalize_title(row["page_title"]))
         ]
-        rows.sort(key=_ORDER_KEY[sort])
+        rows.sort(key=lambda row: _ORDER_KEY[sort](row, flag_cutoff, rival_flag_cutoff))
         rows = rows[:limit]
     else:
         conditions = [_VIEW_SQL[view]]
@@ -276,12 +354,20 @@ def queue_items(
             "rev_id": rev_id,
             "title": title,
             "limit": limit,
+            "flag_cutoff": flag_cutoff,
+            "rival_cutoff": rival_flag_cutoff,
         }
         rows = _sql(store, statement, params)
-    return [_public_item(row) for row in rows]
+    return [_public_item(row, rival_flag_cutoff=rival_flag_cutoff) for row in rows]
 
 
-def edit_detail(store: PredictionStore, rev_id: int) -> dict | None:
+def edit_detail(
+    store: PredictionStore,
+    rev_id: int,
+    *,
+    rival_flag_cutoff: float = DEFAULT_RIVAL_FLAG_CUTOFF,
+) -> dict | None:
+    _check_cutoffs(rival_flag_cutoff)
     if isinstance(store, InMemoryPredictionStore):
         rows = [row for row in _memory_rows(store) if row["rev_id"] == rev_id]
     else:
@@ -290,7 +376,7 @@ def edit_detail(store: PredictionStore, rev_id: int) -> dict | None:
     if not rows:
         return None
     row = rows[0]
-    item = _public_item(row)
+    item = _public_item(row, rival_flag_cutoff=rival_flag_cutoff)
     item["outcome"] = (
         None
         if row["settled_at"] is None
@@ -379,11 +465,16 @@ def _at_half_recall(junk: np.ndarray, scores: np.ndarray) -> tuple[float | None,
 
 
 def live_scoreboard(
-    store: PredictionStore, flag_cutoff: float = 0.381, *, now: float | None = None
+    store: PredictionStore,
+    flag_cutoff: float = DEFAULT_FLAG_CUTOFF,
+    *,
+    rival_flag_cutoff: float = DEFAULT_RIVAL_FLAG_CUTOFF,
+    now: float | None = None,
 ) -> dict:
     """Counts and accuracy of the live run. Only edits whose 48-hour check has passed enter the
     graded set, and accuracy needs both undone and stood edits; until then it is None.
     `undone_total` and `activity` also count recent undos, so they never feed an accuracy number."""
+    _check_cutoffs(flag_cutoff, rival_flag_cutoff)
     now = time.time() if now is None else float(now)
     summary = store.live_summary()
     settled = _settled_rows(store, edited_before=now - SETTLE_HORIZON)
@@ -404,6 +495,8 @@ def live_scoreboard(
         "median_latency_ms": _finite(summary["median_latency_ms"]),
         "last_prediction_at": last_prediction_at(store),
         "flag_cutoff": flag_cutoff,
+        "rival_flag_cutoff": rival_flag_cutoff,
+        "rival_calibrated_cutoff": calibrate_rival_risk(rival_flag_cutoff),
         "pr_auc": None,
         "precision_at_cutoff": None,
         "recall_at_cutoff": None,

@@ -27,6 +27,7 @@ class LiveConfig:
     postgres_dsn: str = "postgresql://trollradar:trollradar@localhost:5432/trollradar"
     model_path: Path = ROOT / "data" / "model.json"
     flag_cutoff: float = 0.381
+    rival_flag_cutoff: float = 0.844
     merge_window_seconds: float = 2.5
     tape_dir: Path | None = None
     tape_retention_hours: int = 24
@@ -47,6 +48,7 @@ class LiveConfig:
             "postgres_dsn": str,
             "model_path": Path,
             "flag_cutoff": float,
+            "rival_flag_cutoff": float,
             "merge_window_seconds": float,
             "tape_dir": Path,
             "tape_retention_hours": int,

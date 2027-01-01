@@ -6,9 +6,8 @@
   const SEARCH_DELAY_MS = 300;
   const LIMIT = 50;
   const HIGHLIGHT_MS = 2600;
-  const PAST_QUEUE_HEADER = 260;
   const CHECK_SECONDS = 48 * 3600;
-  const GAP_WORTH_SAYING = 0.25;
+  const GUIDE_KEY = "radar.guide";
 
   const DIFF_TIMEOUT_MS = 12000;
   const DIFF_STEP_DELAY_MS = 200;
@@ -21,7 +20,8 @@
   const VIEWS = {
     flagged: () => `Edits our model gives at least a ${percent(state.cutoff, 1)} chance of being undone.`,
     undone: () => "Edits another editor has already undone. The score is the one given when the edit was saved, and it never changes.",
-    disagreements: () => "Edits scored by both our model and Wikipedia's own AI, so you can see where they part ways.",
+    disagreements: () =>
+      `Edits where one model flagged the edit and the other did not: ours at ≥ ${percent(state.cutoff, 1)}, Wikipedia's AI at ≥ ${percent(state.rivalCalibratedCutoff, 1)} calibrated (each catches 50% of undone edits).`,
     all: () => "Every edit the model has scored, flagged or not.",
   };
   const SORTS = ["recent", "risk", "views_at_risk", "disagreement"];
@@ -36,6 +36,9 @@
     views: "Undo risk multiplied by how many times the article is read on a typical day. A 50% risk on a page read 2,000 times a day is 1,000 views at risk.",
     check: "An edit counts as undone if another editor reverses it within 48 hours. Early undos show in the queue right away, but accuracy waits until the full 48 hours have passed so it stays fair.",
     prauc: "A score from 0 to 1 for how well a model puts edits that get undone above edits that stay. Random guessing scores about the share of edits that are undone.",
+    get scales() {
+      return `Both bars are on the same scale: estimated chance of being undone within 48 hours. Wikipedia's AI raw scores run high on new-user edits (median near 70%), so we calibrate them to real undo probabilities with Platt scaling fitted on 11,934 October 2026 edits (without changing its ranking). Each bar's tick marks its 50%-recall flag cutoff: ${percent(state.cutoff, 1)} for our model and ${percent(state.rivalCalibratedCutoff, 1)} (${percent(state.rivalCutoff, 1)} raw) for Wikipedia's AI. Ours sits higher because our model is sharper.`;
+    },
     shap: "TreeSHAP splits the model's score into one share per signal. The three signals that moved this edit's score the most are shown, and a longer bar moved it more.",
   };
 
@@ -47,7 +50,7 @@
     undo_reversed: "badge-reversed",
   };
 
-  // Each tab keeps its own sensible default sort (newest first for live feeds, biggest gap for disagreements).
+  // Each tab keeps its own sensible default sort (newest first for live feeds, biggest split for disagreements).
   const state = {
     view: "flagged",
     sorts: { ...DEFAULT_SORTS },
@@ -59,6 +62,8 @@
     openRev: null,
     inspector: null,
     cutoff: 0.381,
+    rivalCutoff: 0.844,
+    rivalCalibratedCutoff: 0.283,
     lastPredictionAt: null,
     timer: null,
     queueSeq: 0,
@@ -72,6 +77,7 @@
     pause: $("pause"),
     refresh: $("refresh"),
     error: $("error"),
+    guide: $("guide"),
     scored: $("pulse-scored"),
     flagged: $("pulse-flagged"),
     flaggedNote: $("pulse-flagged-note"),
@@ -206,6 +212,21 @@
     return risk >= state.cutoff / 2 ? "moderate" : "";
   }
 
+  // Which model flagged the edit alone. Null when both agree or Wikipedia's AI gave no score.
+  function onlyFlaggedBy(item) {
+    if (item.rival_flagged === null || item.flagged === item.rival_flagged) return null;
+    return item.flagged ? "ours" : "rival";
+  }
+
+  const cutoffTitle = (cutoff) => `Flag cutoff at ${percent(cutoff, 1)}`;
+  const rivalCutoffTitle = () => `${cutoffTitle(state.rivalCalibratedCutoff)} (${percent(state.rivalCutoff, 1)} raw Lift Wing)`;
+  const rivalDisplay = (item) => (isNumber(item.rival_calibrated_risk) ? item.rival_calibrated_risk : item.rival_risk);
+
+  function rivalScoreTitle(item) {
+    if (!isNumber(item.rival_risk)) return "Wikipedia's AI has not returned a score for this edit";
+    return `Calibrated from ${percent(item.rival_risk)} raw Lift Wing score (flags at ${percent(state.rivalCalibratedCutoff, 1)} calibrated / ${percent(state.rivalCutoff, 1)} raw)`;
+  }
+
   function statusText(item) {
     const up = isNumber(item.seconds_up) ? duration(item.seconds_up) : null;
     switch (item.status) {
@@ -311,10 +332,10 @@
       [
         ui.thRisk,
         sort === "risk" || sort === "disagreement",
-        sort === "disagreement" ? "Model gap" : "Undo risk",
+        sort === "disagreement" ? "Model split" : "Undo risk",
         sort === "risk"
           ? state.view === "disagreements"
-            ? "Sort by biggest model gap"
+            ? "Sort by biggest model split"
             : "Sorted by highest undo risk"
           : "Sort by highest undo risk",
       ],
@@ -349,6 +370,19 @@
     setText(ui.viewNote, VIEWS[state.view]());
   }
 
+  // Browsers can refuse storage, as some private windows do. The guide then starts open on every visit.
+  function restoreGuide() {
+    try {
+      ui.guide.open = localStorage.getItem(GUIDE_KEY) !== "closed";
+    } catch {}
+  }
+
+  function rememberGuide(open) {
+    try {
+      localStorage.setItem(GUIDE_KEY, open ? "open" : "closed");
+    } catch {}
+  }
+
   const rowFor = (rev) => ui.body.querySelector(`.row[data-rev="${rev}"]`);
   const itemFor = (rev) => state.items.find((item) => item.rev_id === rev);
 
@@ -366,26 +400,32 @@
     return row;
   }
 
+  function patchBar(bar, score, cutoff, title = cutoffTitle(cutoff)) {
+    const track = bar.parentElement;
+    bar.style.width = `${isNumber(score) ? score * 100 : 0}%`;
+    track.title = title;
+    track.querySelector(".bar-cutoff").style.left = `${cutoff * 100}%`;
+  }
+
   function patchRow(row, item) {
     const sort = currentSort();
-    const rated = isNumber(item.rival_risk);
     setText(row.querySelector(".age"), ago(item.edit_at));
     const risk = row.querySelector(".risk-value");
     setText(risk, percent(item.risk));
     risk.className = `risk-value ${riskLevel(item.risk)}`;
     const rival = row.querySelector(".rival-risk");
-    setText(rival, `Wiki AI ${percent(item.rival_risk)}`);
-    rival.title = rated ? "" : "Wikipedia's AI has not returned a score for this edit";
-    rival.classList.toggle("is-far", rated && Math.abs(item.risk - item.rival_risk) >= GAP_WORTH_SAYING);
-    row.querySelector(".bar:not(.rival)").style.width = `${item.risk * 100}%`;
-    row.querySelector(".bar.rival").style.width = `${rated ? item.rival_risk * 100 : 0}%`;
+    setText(rival, `Wiki AI ${percent(rivalDisplay(item))}`);
+    rival.title = rivalScoreTitle(item);
+    rival.classList.toggle("is-flagged", item.rival_flagged === true);
+    patchBar(row.querySelector(".bar:not(.rival)"), item.risk, state.cutoff);
+    patchBar(row.querySelector(".bar.rival"), rivalDisplay(item), state.rivalCalibratedCutoff, rivalCutoffTitle());
 
-    const gapPill = row.querySelector(".gap-pill");
-    const showGap = sort === "disagreement" && rated;
-    gapPill.hidden = !showGap;
-    if (showGap) {
-      const pts = Math.abs(Math.round(item.risk * 100) - Math.round(item.rival_risk * 100));
-      setText(gapPill, `${pts} pt gap`);
+    const pill = row.querySelector(".split-pill");
+    const flaggedBy = state.view === "disagreements" || sort === "disagreement" ? onlyFlaggedBy(item) : null;
+    pill.hidden = flaggedBy === null;
+    if (flaggedBy) {
+      setText(pill, flaggedBy === "ours" ? "Only ours flagged" : "Only Wiki AI flagged");
+      pill.className = `split-pill split-${flaggedBy}`;
     }
 
     const viewsCell = row.querySelector(".cell-views");
@@ -424,9 +464,12 @@
       ];
     }
     return {
-      flagged: ["No flagged edits yet.", "Edits above the cut-off appear here within seconds of being saved."],
+      flagged: ["No flagged edits yet.", "Edits above the cutoff appear here within seconds of being saved."],
       undone: ["No scored edit has been undone yet.", "Edits show up here as soon as another editor undoes them. There is no 48-hour wait."],
-      disagreements: ["No edit has been scored by both models yet.", "Wikipedia's AI is asked about each edit just after our model scores it."],
+      disagreements: [
+        "No disagreements between the two models yet.",
+        `An edit appears here when one model crosses its 50%-recall cutoff (${percent(state.cutoff, 1)} for ours, ${percent(state.rivalCalibratedCutoff, 1)} calibrated for Wikipedia's AI) and the other does not.`,
+      ],
       all: ["No edits have been scored yet.", "Edits by new users appear here within seconds of being saved."],
     }[state.view];
   }
@@ -450,7 +493,7 @@
     ui.updates.hidden = state.pending === null;
     ui.count.hidden = state.pending !== null;
     ui.status.classList.toggle("has-updates", state.pending !== null);
-    if (state.pending) setText(ui.updates, `${count(waiting)} new ${waiting === 1 ? "update" : "updates"} — show`);
+    if (state.pending) setText(ui.updates, `${count(waiting)} new ${waiting === 1 ? "update" : "updates"} · Show`);
   }
 
   function applyQueue(items, { highlight }) {
@@ -501,7 +544,7 @@
   const sameOrder = (items) =>
     items.length === state.items.length && items.every((item, index) => item.rev_id === state.items[index].rev_id);
 
-  const readerIsBusy = () => state.openRev !== null || window.scrollY > PAST_QUEUE_HEADER;
+  const readerIsBusy = () => state.openRev !== null || window.scrollY > ui.queue.offsetTop;
 
   async function loadQueue({ force = false } = {}) {
     const url = queueUrl();
@@ -544,32 +587,55 @@
     firstNew.scrollIntoView({ block: "nearest", behavior: reducedMotion.matches ? "auto" : "smooth" });
   }
 
-  function compareRow(label, fraction, valueText, rival = false) {
+  function compareRow(label, fraction, valueText, rival = false, cutoff = null, title = cutoffTitle(cutoff)) {
     const width = isNumber(fraction) ? clamp(fraction, 0, 1) * 100 : 0;
+    const marked = isNumber(cutoff);
     return el(
       "div",
       { className: "compare-row" },
       el("span", { className: "compare-label", text: label }),
       el(
         "span",
-        { className: "bar-track", "aria-hidden": "true" },
+        { className: "bar-track", "aria-hidden": "true", title: marked ? title : null },
         el("span", { className: rival ? "bar rival" : "bar", style: `width:${width}%` }),
+        marked && el("span", { className: "bar-cutoff", "aria-hidden": "true", style: `left:${cutoff * 100}%` }),
       ),
       el("span", { className: "bar-value", text: valueText }),
     );
   }
 
+  function verdictText(item) {
+    const ours = percent(state.cutoff, 1);
+    const rival = percent(state.rivalCalibratedCutoff, 1);
+    switch (onlyFlaggedBy(item)) {
+      case "ours":
+        return `Only our model flagged this edit (ours ≥ ${ours}, Wikipedia's AI < ${rival}).`;
+      case "rival":
+        return `Only Wikipedia's AI flagged this edit (Wikipedia's AI ≥ ${rival}, ours < ${ours}).`;
+      default:
+        return item.flagged
+          ? `Both models flagged this edit (ours ≥ ${ours}, Wikipedia's AI ≥ ${rival}).`
+          : `Neither model flagged this edit (ours < ${ours}, Wikipedia's AI < ${rival}).`;
+    }
+  }
+
   function modelComparison(item) {
-    const ours = compareRow("Our model", item.risk, percent(item.risk));
+    const ours = compareRow("Our model", item.risk, percent(item.risk), false, state.cutoff);
     if (!isNumber(item.rival_risk)) {
       return [ours, el("p", { className: "caption", text: "Wikipedia's AI has not returned a score for this edit." })];
     }
-    const rows = [ours, compareRow("Wikipedia's AI", item.rival_risk, percent(item.rival_risk), true)];
-    if (Math.abs(item.risk - item.rival_risk) >= GAP_WORTH_SAYING) {
-      const points = Math.round(item.risk * 100) - Math.round(item.rival_risk * 100);
-      const direction = points > 0 ? "higher" : "lower";
+    const score = rivalDisplay(item);
+    const rows = [
+      ours,
+      compareRow("Wikipedia's AI", score, percent(score), true, state.rivalCalibratedCutoff, rivalCutoffTitle()),
+      el("p", { className: "verdict", text: verdictText(item) }),
+    ];
+    if (isNumber(item.rival_calibrated_risk)) {
       rows.push(
-        el("p", { className: "gap", text: `Our model is ${Math.abs(points)} points ${direction} than Wikipedia's AI.` }),
+        el("p", {
+          className: "caption",
+          text: `Wikipedia's AI score is calibrated to the same undo-probability scale (raw Lift Wing score: ${percent(item.rival_risk)}).`,
+        }),
       );
     }
     return rows;
@@ -645,7 +711,7 @@
       el(
         "section",
         {},
-        el("h4", { text: "Our model vs. Wikipedia's AI" }),
+        el("h4", {}, "Our model vs. Wikipedia's AI ", explainButton("scales", "Why are the two flag cutoffs different?")),
         parts.comparison,
         el("p", { className: "caption", text: reach }),
       ),
@@ -1226,7 +1292,7 @@
       parts.push(
         metricTable([
           ["Ranking score (PR-AUC)", decimal(live.pr_auc)],
-          [`Flags that were right, at ${percent(live.flag_cutoff, 1)} cut-off`, percent(live.precision_at_cutoff, 1)],
+          [`Flags that were right, at ${percent(live.flag_cutoff, 1)} cutoff`, percent(live.precision_at_cutoff, 1)],
           ["Undone edits caught", percent(live.recall_at_cutoff, 1)],
           ["False alarms", count(live.false_alarms_at_cutoff)],
           [
@@ -1351,16 +1417,27 @@
 
   const updateActivity = createActivityChart(ui.activity);
 
+  function applyCutoffs(cutoff, rivalCutoff, rivalCalibratedCutoff) {
+    const nextCutoff = isNumber(cutoff) ? cutoff : state.cutoff;
+    const nextRival = isNumber(rivalCutoff) ? rivalCutoff : state.rivalCutoff;
+    const nextCalibrated = isNumber(rivalCalibratedCutoff) ? rivalCalibratedCutoff : state.rivalCalibratedCutoff;
+    if (nextCutoff === state.cutoff && nextRival === state.rivalCutoff && nextCalibrated === state.rivalCalibratedCutoff) return;
+    state.cutoff = nextCutoff;
+    state.rivalCutoff = nextRival;
+    state.rivalCalibratedCutoff = nextCalibrated;
+    renderControls();
+    patchQueue(state.items);
+    const openItem = itemFor(state.openRev);
+    if (state.inspector && openItem) updateInspector(state.inspector, openItem);
+    if (state.shownUrl !== null) renderQueueStatus();
+  }
+
   async function loadScoreboard() {
     try {
       const { live, backtest } = await fetchJSON("/api/scoreboard");
       state.errors.scoreboard = null;
-      if (isNumber(live.flag_cutoff) && live.flag_cutoff !== state.cutoff) {
-        state.cutoff = live.flag_cutoff;
-        patchQueue(state.items);
-      }
+      applyCutoffs(live.flag_cutoff, live.rival_flag_cutoff, live.rival_calibrated_cutoff);
       state.lastPredictionAt = live.last_prediction_at;
-      setText(ui.viewNote, VIEWS[state.view]());
       renderPulse(live);
       updateActivity(live.activity);
       renderLive(live);
@@ -1579,6 +1656,8 @@
     if (state.openRev === rev) closeEdit({ restoreFocus: true });
     else openEdit(rev);
   });
+  restoreGuide();
+  ui.guide.addEventListener("toggle", () => rememberGuide(ui.guide.open));
   wideLayout.addEventListener("change", placeInspector);
   ui.updates.addEventListener("click", showPending);
   ui.pause.addEventListener("click", () => setPaused(!state.paused));

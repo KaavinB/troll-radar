@@ -106,13 +106,14 @@ h4 {
   align-items: flex-end;
   justify-content: space-between;
   gap: 16px 32px;
-  padding: 24px var(--gutter) 20px;
+  padding: 20px var(--gutter) 16px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
 
 .masthead-text {
-  max-width: 68ch;
+  flex: 1 1 480px;
+  max-width: 84ch;
 }
 
 .masthead h1 {
@@ -126,8 +127,12 @@ h4 {
   color: var(--muted);
 }
 
-.subtitle a {
-  white-space: nowrap;
+.masthead-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 20px;
+  margin: 6px 0 0;
+  font-size: 14px;
 }
 
 .masthead-controls {
@@ -228,12 +233,75 @@ main {
   color: var(--high);
 }
 
+.guide {
+  padding: 8px 0 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.guide-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: fit-content;
+  min-height: 24px;
+  border-radius: 2px;
+  color: var(--link);
+  cursor: pointer;
+  list-style: none;
+}
+
+.guide-toggle::-webkit-details-marker {
+  display: none;
+}
+
+.guide-toggle::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-inline: 2px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+
+.guide[open] > .guide-toggle::before {
+  transform: translateY(-2px) rotate(45deg);
+}
+
+.guide-toggle:hover {
+  color: var(--link-hover);
+}
+
+.guide-toggle h2 {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.guide-grid {
+  display: grid;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.guide-grid h3 {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.guide-grid p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+}
+
 .pulse {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(260px, 360px);
   gap: 16px 40px;
   align-items: end;
-  padding: 20px 0;
+  padding: 16px 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -443,7 +511,7 @@ main {
 }
 
 .queue {
-  margin-top: 28px;
+  margin-top: 20px;
 }
 
 .queue h2,
@@ -465,7 +533,7 @@ main {
   align-items: flex-end;
   justify-content: space-between;
   gap: 12px 32px;
-  margin-top: 12px;
+  margin-top: 4px;
   border-bottom: 1px solid var(--line);
 }
 
@@ -758,21 +826,33 @@ input[type="search"]::placeholder {
   white-space: nowrap;
 }
 
-.rival-risk.is-far {
+.rival-risk.is-flagged {
   color: var(--ink);
   font-weight: 600;
 }
 
-.gap-pill {
+.split-pill {
   display: inline-block;
-  margin-top: 4px;
+  margin-top: 6px;
   padding: 1px 6px;
-  border: 1px solid #BFDBFE;
+  border: 1px solid;
   border-radius: 4px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.split-ours {
+  border-color: #BFDBFE;
   background: var(--selected);
   color: var(--link-hover);
-  font: 500 11px/1.35 var(--mono);
-  font-variant-numeric: tabular-nums;
+}
+
+.split-rival {
+  border-color: var(--line-strong);
+  background: var(--neutral-tint);
+  color: var(--ink);
 }
 
 .cell-views {
@@ -981,10 +1061,10 @@ kbd {
   font-size: 14px;
 }
 
-.gap {
+.verdict {
   margin: 8px 0 0;
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .compare-row {
@@ -1001,21 +1081,33 @@ kbd {
 }
 
 .bar-track {
+  position: relative;
   display: block;
   height: 10px;
   background: #E5EAF0;
   border-radius: 2px;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .bar {
   display: block;
   height: 100%;
+  border-radius: inherit;
   background: var(--link);
 }
 
 .bar.rival {
   background: var(--rival);
+}
+
+.bar-cutoff {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--ink);
+  box-shadow: 0 0 0 1px var(--panel);
 }
 
 .bar-value {
@@ -1309,6 +1401,29 @@ kbd {
 .footer p {
   max-width: 100ch;
   margin: 0 0 8px;
+}
+
+@media (min-width: 860px) {
+  .guide-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0;
+  }
+
+  .guide-grid > div {
+    padding-inline: 20px;
+  }
+
+  .guide-grid > div:first-child {
+    padding-left: 0;
+  }
+
+  .guide-grid > div:last-child {
+    padding-right: 0;
+  }
+
+  .guide-grid > div + div {
+    border-left: 1px solid var(--line);
+  }
 }
 
 @media (min-width: 1080px) {
