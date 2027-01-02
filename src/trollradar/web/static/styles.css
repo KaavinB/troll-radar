@@ -175,6 +175,13 @@ h4 {
   color: var(--link-hover);
 }
 
+.button:disabled {
+  border-color: var(--line);
+  background: var(--paper);
+  color: var(--rival);
+  cursor: default;
+}
+
 .button-small {
   min-height: 30px;
   padding: 4px 10px;
@@ -973,16 +980,43 @@ kbd {
 }
 
 .inspector {
+  --inset: 20px;
   display: grid;
   gap: 18px;
-  padding: 16px 20px 20px;
+  padding: 0 var(--inset) 20px;
   background: var(--panel);
+}
+
+.inspector-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-inline: calc(-1 * var(--inset));
+  padding: 8px calc(var(--inset) - 8px) 8px var(--inset);
+  border-bottom: 1px solid var(--line);
+}
+
+.inspector-steps {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.inspector-steps .button {
+  white-space: nowrap;
+}
+
+.inspector-position {
+  color: var(--muted);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .inspector-head {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 4px 12px;
+  gap: 4px;
 }
 
 .inspector-head h3 {
@@ -1000,15 +1034,9 @@ kbd {
   clip: rect(0 0 0 0);
 }
 
-.detail-row .inspector-links {
-  grid-column: 1;
-  grid-row: 1;
-}
-
 .close {
   width: 32px;
   height: 32px;
-  margin: -4px -8px 0 0;
   padding: 0;
   border: 0;
   border-radius: 4px;
@@ -1026,7 +1054,6 @@ kbd {
 .inspector-links {
   display: flex;
   flex-wrap: wrap;
-  grid-column: 1 / -1;
   gap: 2px 16px;
   margin: 0;
   font-size: 13px;
@@ -1553,7 +1580,7 @@ kbd {
   }
 
   .inspector {
-    padding: 12px 12px 20px;
+    --inset: 12px;
   }
 
   .panel {

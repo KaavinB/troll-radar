@@ -61,6 +61,8 @@
     pending: null,
     openRev: null,
     inspector: null,
+    autoOpened: false,
+    dismissed: false,
     cutoff: 0.381,
     rivalCutoff: 0.844,
     rivalCalibratedCutoff: 0.283,
@@ -528,6 +530,7 @@
     if (state.openRev !== null && !itemFor(state.openRev)) closeEdit();
     renderQueueStatus();
     placeInspector();
+    if (state.inspector) renderNav(state.inspector.nav);
     if (focusedRev && !document.activeElement?.closest?.(".row")) {
       rowFor(focusedRev)?.querySelector(".row-toggle").focus({ preventScroll: true });
     }
@@ -544,7 +547,7 @@
   const sameOrder = (items) =>
     items.length === state.items.length && items.every((item, index) => item.rev_id === state.items[index].rev_id);
 
-  const readerIsBusy = () => state.openRev !== null || window.scrollY > ui.queue.offsetTop;
+  const readerIsBusy = () => (state.openRev !== null && !state.autoOpened) || window.scrollY > ui.queue.offsetTop;
 
   async function loadQueue({ force = false } = {}) {
     const url = queueUrl();
@@ -557,6 +560,7 @@
       state.errors.queue = null;
       state.shownUrl = url;
       if (!sameView) {
+        if (state.autoOpened) closeEdit();
         applyQueue(items, { highlight: false });
       } else if (sameOrder(items)) {
         state.pending = null;
@@ -569,6 +573,7 @@
       } else {
         applyQueue(items, { highlight: true });
       }
+      autoOpenTopEdit();
     } catch (error) {
       if (seq !== state.queueSeq) return;
       state.errors.queue = error;
@@ -583,6 +588,7 @@
 
   function showPending() {
     const [firstNew = ui.body.firstElementChild] = applyQueue(state.pending, { highlight: true });
+    autoOpenTopEdit();
     firstNew.querySelector(".row-toggle").focus({ preventScroll: true });
     firstNew.scrollIntoView({ block: "nearest", behavior: reducedMotion.matches ? "auto" : "smooth" });
   }
@@ -676,15 +682,50 @@
     });
   }
 
+  function buildNav() {
+    const arrow = (text) => el("span", { "aria-hidden": "true", text });
+    const button = { type: "button", className: "button button-small" };
+    const nav = {
+      previous: el("button", { ...button, "aria-label": "Previous edit", title: "Previous edit (K)" }, arrow("← "), "Previous"),
+      position: el("span", { className: "inspector-position" }),
+      next: el("button", { ...button, "aria-label": "Next edit", title: "Next edit (J)" }, "Next", arrow(" →")),
+      close: el("button", { type: "button", className: "close", "aria-label": "Close this edit" }, "×"),
+    };
+    nav.previous.addEventListener("click", () => stepRow(-1, { focusTarget: "previous" }));
+    nav.next.addEventListener("click", () => stepRow(1, { focusTarget: "next" }));
+    nav.close.addEventListener("click", dismissEdit);
+    nav.node = el(
+      "div",
+      { className: "inspector-nav" },
+      el("div", { className: "inspector-steps" }, nav.previous, nav.position, nav.next),
+      nav.close,
+    );
+    return nav;
+  }
+
+  function renderNav(nav) {
+    const focused = document.activeElement;
+    const index = state.items.findIndex((item) => item.rev_id === state.openRev);
+    setText(nav.position, `${index + 1} of ${state.items.length}`);
+    nav.previous.disabled = index <= 0;
+    nav.next.disabled = index >= state.items.length - 1;
+    if (focused === nav.previous || focused === nav.next) focusNav(nav, focused);
+  }
+
+  // A disabled button cannot hold focus, so it goes to the other step button, or to close.
+  function focusNav(nav, preferred) {
+    const target = [preferred, nav.previous, nav.next, nav.close].find((button) => !button.disabled);
+    target.focus({ preventScroll: true });
+  }
+
   function buildInspector(item) {
     const parts = {
+      nav: buildNav(),
       timeline: el("p", { className: "timeline" }),
       comparison: el("div", { className: "compare" }),
       problem: el("p", { className: "caption", role: "status", hidden: true }),
       diff: el("div", { className: "diff" }),
     };
-    const close = el("button", { type: "button", className: "close", "aria-label": "Close this edit" }, "×");
-    close.addEventListener("click", () => closeEdit({ restoreFocus: true }));
 
     const reach = isNumber(item.daily_views)
       ? `Read about ${count(item.daily_views)} times a day, which puts about ${count(item.expected_views_at_risk)} views at risk.`
@@ -693,11 +734,11 @@
     parts.node = el(
       "article",
       { className: "inspector", id: "inspector", "aria-labelledby": "inspector-title" },
+      parts.nav.node,
       el(
         "header",
         { className: "inspector-head" },
         el("h3", { id: "inspector-title", text: item.display_title }),
-        close,
         el(
           "p",
           { className: "inspector-links" },
@@ -725,6 +766,7 @@
       ),
       el("section", {}, el("h4", { text: "What the edit changed" }), parts.diff),
     );
+    renderNav(parts.nav);
     updateInspector(parts, item);
     return parts;
   }
@@ -771,36 +813,52 @@
     state.inspector?.node.remove();
     state.inspector = null;
     state.openRev = null;
+    state.autoOpened = false;
     if (explaining && !explaining.isConnected) closeExplainer();
   }
 
-  function closeEdit({ restoreFocus = false } = {}) {
-    if (state.openRev === null) return;
-    const row = rowFor(state.openRev);
+  function closeEdit() {
     clearInspector();
     placeInspector();
-    if (restoreFocus) row?.querySelector(".row-toggle").focus();
   }
 
-  function openEdit(rev, { stepping = false } = {}) {
+  function dismissEdit() {
+    if (state.openRev === null) return;
+    const row = rowFor(state.openRev);
+    closeEdit();
+    state.dismissed = true;
+    row?.querySelector(".row-toggle").focus();
+  }
+
+  // focusTarget is "none", "row", or the nav button to focus: "previous" or "next".
+  function openEdit(rev, { auto = false, focusTarget = "none", diffDelay = 0 } = {}) {
     const row = rowFor(rev);
     const item = itemFor(rev);
     if (!row || !item) return;
-    const top = row.getBoundingClientRect().top;
+    const fromNav = focusTarget === "previous" || focusTarget === "next";
+    // Closing a drawer above this row would pull the row, or the inline nav button, away from the pointer.
+    const held = () => (fromNav && !wideLayout.matches ? state.inspector.nav.node : row);
+    const top = held().getBoundingClientRect().top;
     clearInspector();
     state.openRev = rev;
+    state.autoOpened = auto;
+    state.dismissed = false;
     state.inspector = buildInspector(item);
     markRow(rev, true);
     placeInspector();
     ui.side.scrollTop = 0;
-    // Closing a drawer above this row would pull the row away from the pointer.
-    window.scrollBy({ top: row.getBoundingClientRect().top - top, behavior: "instant" });
-    if (stepping) {
-      row.querySelector(".row-toggle").focus({ preventScroll: true });
-      row.scrollIntoView({ block: "nearest" });
-    }
-    loadDiff(item, state.inspector.diff, stepping ? DIFF_STEP_DELAY_MS : 0);
-    if (!stepping) refreshOpenEdit();
+    if (!auto) window.scrollBy({ top: held().getBoundingClientRect().top - top, behavior: "instant" });
+    if (fromNav) focusNav(state.inspector.nav, state.inspector.nav[focusTarget]);
+    else if (focusTarget === "row") row.querySelector(".row-toggle").focus({ preventScroll: true });
+    if (focusTarget !== "none") row.scrollIntoView({ block: "nearest" });
+    loadDiff(item, state.inspector.diff, diffDelay);
+    if (!auto && diffDelay === 0) refreshOpenEdit();
+  }
+
+  // Only the wide layout has room beside the table. Inline, an unasked-for edit would push the rows down.
+  function autoOpenTopEdit() {
+    if (!wideLayout.matches || state.dismissed || state.openRev !== null || !state.items.length) return;
+    openEdit(state.items[0].rev_id, { auto: true });
   }
 
   async function refreshOpenEdit() {
@@ -1481,6 +1539,7 @@
   }
 
   function changeQueue() {
+    state.dismissed = false;
     renderControls();
     syncAddress();
     loadQueue();
@@ -1493,10 +1552,10 @@
   }
 
   let searchTimer = null;
-  function applySearch() {
+  function applySearch({ submitted = false } = {}) {
     clearTimeout(searchTimer);
     const q = ui.search.value.trim();
-    if (q === state.q) return;
+    if (q === state.q && !submitted) return;
     state.q = q;
     changeQueue();
   }
@@ -1506,14 +1565,14 @@
     return !ui.ledger.hidden && bottom > 0 && top < window.innerHeight;
   }
 
-  function stepRow(delta) {
+  function stepRow(delta, options) {
     const rows = [...ui.body.querySelectorAll(".row")];
     if (!rows.length) return false;
     const current = rows.indexOf(rowFor(state.openRev) || document.activeElement?.closest?.(".row"));
     const firstVisible = rows.findIndex((row) => row.getBoundingClientRect().top >= 0);
     const next = current === -1 ? Math.max(firstVisible, 0) : current + delta;
     if (next < 0 || next >= rows.length) return false;
-    openEdit(Number(rows[next].dataset.rev), { stepping: true });
+    openEdit(Number(rows[next].dataset.rev), options);
     return true;
   }
 
@@ -1522,7 +1581,7 @@
   function bridgeTab(event) {
     if (!state.inspector || !wideLayout.matches) return;
     const row = rowFor(state.openRev);
-    const inside = [...state.inspector.node.querySelectorAll("a[href], button")];
+    const inside = [...state.inspector.node.querySelectorAll("a[href], button:not(:disabled)")];
     const rowLink = row.querySelector(".diff-link");
     const nextToggle = row.nextElementSibling?.querySelector(".row-toggle");
     let target = null;
@@ -1593,7 +1652,7 @@
         closeExplainer();
         button.focus();
       } else if (!(event.target === ui.search && ui.search.value)) {
-        closeEdit({ restoreFocus: true });
+        dismissEdit();
       }
       return;
     }
@@ -1605,7 +1664,7 @@
     if (!delta || event.target.closest?.("input, select, textarea")) return;
     const isArrow = event.key.startsWith("Arrow");
     if (isArrow && (event.target.closest?.(".inspector") || !ledgerInView())) return;
-    if (stepRow(delta)) event.preventDefault();
+    if (stepRow(delta, { focusTarget: "row", diffDelay: DIFF_STEP_DELAY_MS })) event.preventDefault();
   });
 
   for (const [index, tab] of ui.tabs.entries()) {
@@ -1627,7 +1686,7 @@
 
   ui.controls.addEventListener("submit", (event) => {
     event.preventDefault();
-    applySearch();
+    applySearch({ submitted: true });
   });
   ui.search.addEventListener("input", () => {
     clearTimeout(searchTimer);
@@ -1653,12 +1712,15 @@
     const row = event.target.closest(".row");
     if (!row) return;
     const rev = Number(row.dataset.rev);
-    if (state.openRev === rev) closeEdit({ restoreFocus: true });
+    if (state.openRev === rev) dismissEdit();
     else openEdit(rev);
   });
   restoreGuide();
   ui.guide.addEventListener("toggle", () => rememberGuide(ui.guide.open));
-  wideLayout.addEventListener("change", placeInspector);
+  wideLayout.addEventListener("change", () => {
+    placeInspector();
+    autoOpenTopEdit();
+  });
   ui.updates.addEventListener("click", showPending);
   ui.pause.addEventListener("click", () => setPaused(!state.paused));
   ui.refresh.addEventListener("click", () => refreshAll({ force: true }));
